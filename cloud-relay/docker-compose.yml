@@ -1,0 +1,18 @@
+services:
+  ai-session-relay:
+    build: .
+    container_name: ai-session-relay
+    restart: unless-stopped
+    ports:
+      # 默认仅供本机反向代理访问，公网入口由 HTTPS 代理提供。
+      - "127.0.0.1:18767:18767"
+    environment:
+      RELAY_PORT: "18767"
+      # 将频道状态保存在下方挂载的数据卷中。
+      RELAY_DATA_FILE: "/data/relay-channels.json"
+      RELAY_MIN_LEN: "6"
+      RELAY_CAP_MB: "4500"
+      # 可选：如只想单人独占中继，取消下面注释并设成你的固定强密钥
+      # RELAY_TOKEN: "replace-with-your-strong-secret"
+    volumes:
+      - ./data:/data

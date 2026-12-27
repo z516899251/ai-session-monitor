@@ -1,0 +1,52 @@
+# Local Android release signing keys & secrets (NEVER COMMIT!)
+.local-signing/
+*.jks
+*.keystore
+signing.properties
+
+# Built release binaries & local runtime data (publish via GitHub Releases)
+交付/
+data/
+logs/
+*.exe
+*.apk
+*.aab
+*.msi
+
+# .NET build artifacts
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+
+# Android / Gradle build artifacts & local SDK paths
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+
+# 保持本地配置、令牌与运行时会话状态私有
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.key
+*.jsonl
+relay-channels.json
+ag-titles-cache.json
+
+# Cloud relay runtime state
+cloud-relay/data/
+cloud-relay-app/data/
+
+# Node & OS noise
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp

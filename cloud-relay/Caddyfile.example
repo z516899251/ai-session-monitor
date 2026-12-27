@@ -1,0 +1,8 @@
+# Caddy HTTPS 反向代理示例（强烈建议公网部署云中继时启用 HTTPS）
+# 将 relay.example.com 替换为你自己的域名并解析到云服务器 IP，Caddy 会自动申请免费 Let's Encrypt 证书。
+relay.example.com {
+    reverse_proxy 127.0.0.1:18767 {
+        # 禁用缓冲以确保 SSE 实时推送零延迟
+        flush_interval -1
+    }
+}

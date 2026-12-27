@@ -1,0 +1,7 @@
+{
+  "name": "ai-session-monitor",
+  "displayName": "AI 会话哨兵 · 回复桥接",
+  "description": "将本机 AI 会话哨兵收到的手机远程回复，通过官方 agentapi 安全投递到对应的反重力会话。",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg"
+}

@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["bridge.mjs"],
+  "restart_policy": "always",
+  "display_name": "AI 会话哨兵 · 反重力回复桥接",
+  "description": "仅监听本机回环地址，接收 AI 会话哨兵 EXE 转发的手机远程回复，并通过官方 agentapi 投递给指定反重力会话。"
+}

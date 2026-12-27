@@ -1,0 +1,43 @@
+name: Bug 反馈 / Bug Report
+description: 反馈监听异常、连接失败、UI 显示或远程回复问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认电脑端、手机端（以及云中继，如使用）均为最新 Release 版本
+          required: true
+        - label: 我已剔除日志和截图中的个人配对码、服务器 IP 或隐私信息
+          required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 使用模式
+      options:
+        - 局域网模式（LAN）
+        - 云推送模式（自建 Windows 云中继 EXE）
+        - 云推送模式（自建 Linux / Docker 云中继）
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: 各端版本号与系统环境
+      placeholder: "例：PC EXE v2.6.0 (Win11) / Android APK v2.5.0 (小米 14) / Relay v2.4.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请清晰描述遇到了什么问题，以及如何复现（可附脱敏截图）
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 电脑端运行日志（可选，请注意打码隐私）
+      render: text

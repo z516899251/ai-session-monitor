@@ -1,0 +1,19 @@
+name: 功能建议 / Feature Request
+description: 提出新功能想法、交互优化或新 AI 工具适配建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景 / 痛点
+      placeholder: 你在什么使用场景下需要这个能力？
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的实现方式
+      placeholder: 描述你理想中的交互或功能形态
+    validations:
+      required: true

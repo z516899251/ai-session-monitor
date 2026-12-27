@@ -1,0 +1,129 @@
+name: Build & Publish Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 编译和测试只需读取代码，仅标签发布任务可以写入 Release。
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Build desktop monitor and relay
+        shell: pwsh
+        run: |
+          ./build-exe.ps1
+          ./build-relay-exe.ps1
+      - name: Test with synthetic sessions
+        run: node scripts/test_oss_e2e.mjs
+      - name: Prepare Windows downloads
+        shell: pwsh
+        run: |
+          # 发布文件使用固定英文名，便于 README 链接与哈希清单跨平台复用。
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item -LiteralPath '交付/AI会话哨兵.exe' -Destination dist/AI-Session-Monitor-Windows-x64.exe
+          Copy-Item -LiteralPath '交付/AI会话哨兵-云中继.exe' -Destination dist/AI-Session-Monitor-Relay-Windows-x64.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries
+          path: dist/*.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK 35
+        run: |
+          # GitHub 的 Ubuntu 镜像预置了 Android 命令行工具。
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - name: Prepare optional signing key for a release tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          # 只在本步骤按需载入四项签名参数，不把它们写到构建日志或制品中。
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # 未配置签名时仍执行正式构建，稍后由维护者在草稿中补充本地签名包。
+          if [[ -z "$KEYSTORE_B64" ]]; then exit 0; fi
+          test -n "$STORE_PASS" && test -n "$KEY_ALIAS" && test -n "$KEY_PASS" || exit 1
+          umask 077
+          mkdir -p .local-signing
+          printf '%s' "$KEYSTORE_B64" | base64 -d > .local-signing/aisession-release.jks
+          printf '%s\n' 'storeFile=.local-signing/aisession-release.jks' "storePassword=$STORE_PASS" "keyAlias=$KEY_ALIAS" "keyPassword=$KEY_PASS" > .local-signing/signing.properties
+      - name: Build release APK and verify its signature when configured
+        id: apk
+        working-directory: android
+        run: |
+          ./gradlew assembleRelease --console=plain
+          # 只有验证通过的正式签名包才能进入公开下载列表。
+          if [[ -f ../.local-signing/signing.properties ]]; then
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
+            cp app/build/outputs/apk/release/app-release.apk ../AI-Session-Monitor-Android.apk
+            echo 'signed=true' >> "$GITHUB_OUTPUT"
+          else
+            test -s app/build/outputs/apk/release/app-release-unsigned.apk
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.apk.outputs.signed == 'true'
+        with:
+          name: signed-android
+          path: AI-Session-Monitor-Android.apk
+          if-no-files-found: error
+
+  release:
+    needs: [build-windows, build-android]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish signed packages or prepare a draft
+        working-directory: dist
+        env:
+          # 发布令牌仅供当前仓库的 GitHub CLI 使用。
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -s AI-Session-Monitor-Windows-x64.exe
+          test -s AI-Session-Monitor-Relay-Windows-x64.exe
+          if [[ -s AI-Session-Monitor-Android.apk ]]; then
+            # 清单仅包含本次实际发布的三个安装包。
+            sha256sum *.exe *.apk > SHA256SUMS.txt
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes *.exe *.apk SHA256SUMS.txt
+          else
+            # 不用调试签名替代正式签名，避免旧用户无法覆盖安装。
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes "请补充本地签名 APK 和三份安装包的 SHA256SUMS.txt 后再发布。" *.exe
+          fi

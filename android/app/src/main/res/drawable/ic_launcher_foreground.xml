@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 方案 B · 极简哨铃（Adaptive Icon 安全区内居中绘制：炭墨几何铃铛 + 钴蓝提示点） -->
+    <path
+        android:fillColor="#18181B"
+        android:pathData="M54,28 C41.5,28 35,36.8 35,48.2 L35,61.2 L29.4,67.8 C28.4,69.0 29.3,70.8 30.8,70.8 L77.2,70.8 C78.7,70.8 79.6,69.0 78.6,67.8 L73,61.2 L73,48.2 C73,36.8 66.5,28 54,28 Z" />
+    <path
+        android:fillColor="#18181B"
+        android:pathData="M46.8,74.8 C47.8,78.6 50.6,81.0 54,81.0 C57.4,81.0 60.2,78.6 61.2,74.8 Z" />
+    <!-- 白色隔离环 + 右上角经典钴蓝通知圆点 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M73.5,35.5m-11.2,0a11.2,11.2 0,1 1,22.4 0a11.2,11.2 0,1 1,-22.4 0" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M73.5,35.5m-8.2,0a8.2,8.2 0,1 1,16.4 0a8.2,8.2 0,1 1,-16.4 0" />
+</vector>

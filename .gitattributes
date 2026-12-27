@@ -1,0 +1,9 @@
+# 在 Linux 构建机和 Windows 检出目录中保留可执行脚本的正确换行。
+* text=auto
+*.sh text eol=lf
+android/gradlew text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.ico binary
+*.jar binary
