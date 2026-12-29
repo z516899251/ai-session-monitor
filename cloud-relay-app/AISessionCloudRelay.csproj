@@ -10,9 +10,9 @@
     <RootNamespace>AISessionCloudRelay</RootNamespace>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>2.4.0</Version>
-    <FileVersion>2.4.0.0</FileVersion>
-    <AssemblyVersion>2.4.0.0</AssemblyVersion>
+    <Version>2.6.0</Version>
+    <FileVersion>2.6.0.0</FileVersion>
+    <AssemblyVersion>2.6.0.0</AssemblyVersion>
     <Product>AI 会话哨兵 · 云中继服务</Product>
     <Description>AI 会话哨兵多用户超省流云服务器中继（按识别码独立隔离与防冲突校验）</Description>
 

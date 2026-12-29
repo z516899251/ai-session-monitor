@@ -84,7 +84,7 @@ public sealed class ChannelSummaryDto
 
 public static class RelayHelpers
 {
-    public const string AppVersion = "2.4.0";
+    public const string AppVersion = "2.6.0";
     private const string StartupRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupValueName = "AISessionCloudRelay";
 

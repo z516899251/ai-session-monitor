@@ -196,14 +196,15 @@ public sealed class CloudRelayUplink : IDisposable
     public void StartCommandStream(
         Func<ReplyCommandRequest, Task<ReplyExecutionResult>> onReplyCommand,
         Func<RpcTunnelRequest, Task<RpcTunnelResponse>>? onRpcRequest = null,
-        Action? onConnectionChanged = null)
+        Action? onConnectionChanged = null,
+        Func<SessionControlRequest, Task<SessionControlResult>>? onControlCommand = null)
     {
         StopCommandStream();
         if (!_enabled) return;
 
         var cts = new CancellationTokenSource();
         _cmdStreamCts = cts;
-        _ = Task.Run(() => RunCommandStreamLoopAsync(onReplyCommand, onRpcRequest, onConnectionChanged, cts.Token));
+        _ = Task.Run(() => RunCommandStreamLoopAsync(onReplyCommand, onRpcRequest, onConnectionChanged, onControlCommand, cts.Token));
     }
 
     public void StopCommandStream()
@@ -218,6 +219,7 @@ public sealed class CloudRelayUplink : IDisposable
         Func<ReplyCommandRequest, Task<ReplyExecutionResult>> onReplyCommand,
         Func<RpcTunnelRequest, Task<RpcTunnelResponse>>? onRpcRequest,
         Action? onConnectionChanged,
+        Func<SessionControlRequest, Task<SessionControlResult>>? onControlCommand,
         CancellationToken ct)
     {
         int backoffMs = 2000;
@@ -288,6 +290,10 @@ public sealed class CloudRelayUplink : IDisposable
                             if (ev == "reply_command")
                             {
                                 _ = HandleIncomingReplyCommandAsync(payload, onReplyCommand);
+                            }
+                            else if (ev == "control_command" && onControlCommand != null)
+                            {
+                                _ = HandleIncomingControlCommandAsync(payload, onControlCommand);
                             }
                             else if (ev == "rpc_request" && onRpcRequest != null)
                             {
@@ -388,6 +394,61 @@ public sealed class CloudRelayUplink : IDisposable
         }
     }
 
+    private async Task HandleIncomingControlCommandAsync(
+        string jsonPayload,
+        Func<SessionControlRequest, Task<SessionControlResult>> onControlCommand)
+    {
+        SessionControlRequest? cmd = null;
+        try
+        {
+            cmd = JsonSerializer.Deserialize<SessionControlRequest>(jsonPayload, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true
+            });
+        }
+        catch { }
+
+        if (cmd == null || string.IsNullOrWhiteSpace(cmd.ControlId)) return;
+
+        SessionControlResult result;
+        try
+        {
+            result = await onControlCommand(cmd);
+        }
+        catch (Exception ex)
+        {
+            result = new SessionControlResult
+            {
+                Ok = false,
+                StatusCode = 500,
+                Source = cmd.Source,
+                SessionId = cmd.SessionId,
+                Action = cmd.Action,
+                Error = $"本地执行会话控制异常：{ex.Message}"
+            };
+        }
+
+        try
+        {
+            await PostJsonAsync("/relay/control-ack", new
+            {
+                pcId = _getPcId(),
+                controlId = cmd.ControlId,
+                ok = result.Ok,
+                statusCode = result.StatusCode,
+                action = result.Action,
+                mode = result.Mode,
+                status = result.Status,
+                message = result.Message,
+                error = result.Error
+            });
+        }
+        catch (Exception ex)
+        {
+            _log($"回传云中继控制结果失败：{ex.Message}");
+        }
+    }
+
     private async Task HandleIncomingRpcRequestAsync(
         string jsonPayload,
         Func<RpcTunnelRequest, Task<RpcTunnelResponse>> onRpcRequest)
@@ -439,6 +500,82 @@ public sealed class CloudRelayUplink : IDisposable
         catch (Exception ex)
         {
             _log($"回传云中继按需拉取数据失败（{rpcReq.Action}）：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 流式下载云中继暂存的手机附件（64 KB 缓冲区、无大小上限、60 秒单次读超时，零整文件驻留内存）
+    /// </summary>
+    public async Task<(bool Ok, long BytesCopied, string Error)> DownloadStagedUploadToStreamAsync(
+        string uploadId,
+        Stream destination,
+        CancellationToken ct = default)
+    {
+        if (!_enabled || string.IsNullOrEmpty(_url) || string.IsNullOrEmpty(_token))
+        {
+            return (false, 0, "云中继未启用或地址为空");
+        }
+        if (string.IsNullOrWhiteSpace(uploadId))
+        {
+            return (false, 0, "附件 ID 为空");
+        }
+
+        try
+        {
+            var pcId = Uri.EscapeDataString(_getPcId());
+            var dlUrl = $"{_url}/relay/upload?id={Uri.EscapeDataString(uploadId.Trim())}&pcId={pcId}";
+            using var req = new HttpRequestMessage(HttpMethod.Get, dlUrl);
+            req.Headers.Add("X-Relay-Token", _token);
+
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(30));
+            using var resp = await _streamHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, connectCts.Token);
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                var errBody = await resp.Content.ReadAsStringAsync(ct);
+                string detail = $"HTTP {(int)resp.StatusCode}";
+                try
+                {
+                    using var doc = JsonDocument.Parse(errBody);
+                    if (doc.RootElement.TryGetProperty("error", out var eEl) && eEl.GetString() is string es && !string.IsNullOrWhiteSpace(es))
+                    {
+                        detail = es;
+                    }
+                }
+                catch { }
+                return (false, 0, detail);
+            }
+
+            long? expectedLen = resp.Content.Headers.ContentLength;
+            await using var respStream = await resp.Content.ReadAsStreamAsync(ct);
+            var buf = new byte[65536];
+            long total = 0;
+
+            while (true)
+            {
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(TimeSpan.FromSeconds(60));
+                int n = await respStream.ReadAsync(buf, 0, buf.Length, readCts.Token);
+                if (n <= 0) break;
+                await destination.WriteAsync(buf, 0, n, ct);
+                total += n;
+            }
+            await destination.FlushAsync(ct);
+
+            if (expectedLen.HasValue && expectedLen.Value > 0 && total != expectedLen.Value)
+            {
+                return (false, total, $"云端附件下载不完整（预期 {expectedLen.Value} 字节，实收 {total} 字节）");
+            }
+            return (true, total, "");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (false, 0, "附件下载已取消");
+        }
+        catch (Exception ex)
+        {
+            return (false, 0, $"云端附件下载异常：{ex.Message}");
         }
     }
 

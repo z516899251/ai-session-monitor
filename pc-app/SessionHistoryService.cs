@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -43,6 +44,14 @@ public sealed class SessionHistoryService : IDisposable
         @"^\s*-\s*([A-Za-z]:[/\\][^\r\n]+?\.(?:png|jpe?g|webp|gif|bmp))\s*$",
         RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex MobileAttachmentBlockRegex = new(
+        @"(?:\r?\n)*\[来自手机上传的附件\]\r?\n([\s\S]*?)(?:\r?\n（以上文件已保存到本机[^\r\n]*）)?\s*$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex MobileAttachmentLineRegex = new(
+        @"^\s*-\s*\[(图片|文件)\]\s+(.+?)\s+\(([^)]+)\):\s+(.+?)\s*$",
+        RegexOptions.Multiline | RegexOptions.Compiled);
+
     private static readonly Regex MarkdownImageOrFileLinkRegex = new(
         @"!?\[[^\]]*\]\((?:file:///)?([A-Za-z]:[/\\][^)\r\n]+?\.(?:png|jpe?g|webp|gif|bmp)|/[^)\r\n]+?\.(?:png|jpe?g|webp|gif|bmp))\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -54,6 +63,10 @@ public sealed class SessionHistoryService : IDisposable
     private static readonly Regex SafeIdRegex = new(
         @"^[A-Za-z0-9][A-Za-z0-9_.:-]{3,160}$",
         RegexOptions.Compiled);
+
+    private static readonly Regex CodexRolloutUuidRegex = new(
+        @"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex AgBgTaskStartRegex = new(
         @"^(?:Created At:[^\r\n]*\r?\n)?Tool is running as a background task with task id:\s*([A-Za-z0-9_./-]+)",
@@ -96,6 +109,8 @@ public sealed class SessionHistoryService : IDisposable
     /// <summary>合成数据回归和预览模式不加载用户的 Sidecar 会话标题或内容。</summary>
     internal bool UseSidecar { get; init; } = true;
 
+    internal Func<string, DateTime, bool>? IsCodexStoppedByUserAfter { get; set; }
+
     private sealed record CachedTailSummary(
         DateTime MtimeUtc,
         long Length,
@@ -108,13 +123,17 @@ public sealed class SessionHistoryService : IDisposable
     private readonly ConcurrentDictionary<string, MediaDescriptor> _mediaRegistry = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _mediaOrder = new();
     private readonly ConcurrentDictionary<string, string> _agTitleCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _agConvProjectCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _agProjectNameById = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _codexRolloutPathCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _codexProjectCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedTailSummary> _tailSummaryCache = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly object _titlePersistLock = new();
+    private readonly object _projectPersistLock = new();
     private List<SidecarConversationMeta> _lastSidecarList = new();
     private DateTime _lastSidecarFetchUtc = DateTime.MinValue;
+    private DateTime _lastAgProjectsScanUtc = DateTime.MinValue;
 
     public SessionHistoryService(
         Func<string> getAgBrainDir,
@@ -133,9 +152,199 @@ public sealed class SessionHistoryService : IDisposable
             Timeout = TimeSpan.FromSeconds(5)
         };
         LoadAgTitleCache();
+        LoadAgProjectCache();
     }
 
     private string TitleCachePath => Path.Combine(_getDataDir(), "ag-titles-cache.json");
+    private string ProjectCachePath => Path.Combine(_getDataDir(), "ag-projects-cache.json");
+
+    private void LoadAgProjectCache()
+    {
+        try
+        {
+            if (!File.Exists(ProjectCachePath)) return;
+            var map = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(ProjectCachePath), JsonOpts);
+            if (map == null) return;
+            foreach (var kv in map)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    _agConvProjectCache[kv.Key] = kv.Value;
+            }
+        }
+        catch { }
+    }
+
+    private void SaveAgProjectCache()
+    {
+        lock (_projectPersistLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(_getDataDir());
+                var snapshot = _agConvProjectCache.ToDictionary(k => k.Key, v => v.Value);
+                var tmp = ProjectCachePath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOpts), Encoding.UTF8);
+                File.Move(tmp, ProjectCachePath, overwrite: true);
+            }
+            catch { }
+        }
+    }
+
+    private string ResolveAntigravityProjectsDir()
+    {
+        try
+        {
+            var brainDir = _getAgBrainDir();
+            if (!string.IsNullOrWhiteSpace(brainDir))
+            {
+                var agDir = Path.GetDirectoryName(brainDir.TrimEnd('\\', '/'));
+                var geminiDir = !string.IsNullOrEmpty(agDir) ? Path.GetDirectoryName(agDir) : null;
+                if (!string.IsNullOrEmpty(geminiDir))
+                {
+                    var candidate = Path.Combine(geminiDir, "config", "projects");
+                    if (Directory.Exists(candidate)) return candidate;
+                }
+            }
+        }
+        catch { }
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "config", "projects");
+    }
+
+    private void RefreshAntigravityProjectsMapIfNeeded(bool force = false)
+    {
+        if (!force && (DateTime.UtcNow - _lastAgProjectsScanUtc).TotalSeconds < 10 && _agProjectNameById.Count > 0)
+            return;
+        _lastAgProjectsScanUtc = DateTime.UtcNow;
+
+        var projectsDir = ResolveAntigravityProjectsDir();
+        if (!Directory.Exists(projectsDir)) return;
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(projectsDir, "*.json"))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(file, Encoding.UTF8));
+                    var r = doc.RootElement;
+                    if (r.TryGetProperty("sidecar", out var scEl) && scEl.ValueKind == JsonValueKind.Object)
+                        continue;
+
+                    var id = r.TryGetProperty("id", out var idEl)
+                        ? (idEl.GetString()?.Trim() ?? "")
+                        : Path.GetFileNameWithoutExtension(file);
+                    if (string.IsNullOrEmpty(id) ||
+                        string.Equals(id, "outside-of-project", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string name = r.TryGetProperty("name", out var nEl) ? (nEl.GetString()?.Trim() ?? "") : "";
+                    if (string.IsNullOrEmpty(name) ||
+                        string.Equals(name, "Outside of Project", StringComparison.OrdinalIgnoreCase))
+                    {
+                        name = ExtractFolderNameFromProjectResources(r);
+                    }
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        _agProjectNameById[id] = name;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    private static string ExtractFolderNameFromProjectResources(JsonElement projectRoot)
+    {
+        try
+        {
+            if (!projectRoot.TryGetProperty("projectResources", out var pr) ||
+                !pr.TryGetProperty("resources", out var arr) ||
+                arr.ValueKind != JsonValueKind.Array)
+            {
+                return "";
+            }
+            foreach (var item in arr.EnumerateArray())
+            {
+                string? uri = null;
+                if (item.TryGetProperty("folderUri", out var fuEl)) uri = fuEl.GetString();
+                else if (item.TryGetProperty("gitFolder", out var gfEl) && gfEl.TryGetProperty("folderUri", out var gfuEl))
+                    uri = gfuEl.GetString();
+                if (string.IsNullOrWhiteSpace(uri)) continue;
+
+                var decoded = Uri.UnescapeDataString(uri).Replace('\\', '/').TrimEnd('/');
+                int idx = decoded.LastIndexOf('/');
+                var leaf = idx >= 0 ? decoded[(idx + 1)..] : decoded;
+                if (!string.IsNullOrWhiteSpace(leaf)) return leaf;
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    public string ResolveAntigravityProjectName(string? projectId)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) ||
+            string.Equals(projectId, "outside-of-project", StringComparison.OrdinalIgnoreCase))
+        {
+            return "";
+        }
+        RefreshAntigravityProjectsMapIfNeeded();
+        if (_agProjectNameById.TryGetValue(projectId.Trim(), out var name)) return name;
+
+        // 若是刚新建的工作空间，立即强制重扫一次
+        RefreshAntigravityProjectsMapIfNeeded(force: true);
+        return _agProjectNameById.TryGetValue(projectId.Trim(), out var refreshed) ? refreshed : "";
+    }
+
+    public bool TryGetCachedAntigravityProject(string convId, out string projectName)
+    {
+        return _agConvProjectCache.TryGetValue(convId, out projectName!) && !string.IsNullOrWhiteSpace(projectName);
+    }
+
+    private static long ParseIsoToUtcMs(string? iso)
+    {
+        if (string.IsNullOrWhiteSpace(iso)) return 0;
+        if (DateTimeOffset.TryParse(
+                iso.Trim(),
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind | DateTimeStyles.AssumeUniversal,
+                out var dto))
+        {
+            return dto.ToUnixTimeMilliseconds();
+        }
+        return 0;
+    }
+
+    private static string NormalizeUtcIso(string? iso, DateTime? fallbackUtc = null)
+    {
+        long ms = ParseIsoToUtcMs(iso);
+        if (ms > 0)
+        {
+            return DateTimeOffset.FromUnixTimeMilliseconds(ms).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        }
+        if (fallbackUtc.HasValue)
+        {
+            return new DateTimeOffset(DateTime.SpecifyKind(fallbackUtc.Value, DateTimeKind.Utc))
+                .ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        }
+        return "";
+    }
+
+    private static string MaxIso(params string?[] candidates)
+    {
+        long bestMs = 0;
+        foreach (var c in candidates)
+        {
+            long ms = ParseIsoToUtcMs(c);
+            if (ms > bestMs) bestMs = ms;
+        }
+        return bestMs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(bestMs).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)
+            : "";
+    }
 
     private void LoadAgTitleCache()
     {
@@ -213,6 +422,8 @@ public sealed class SessionHistoryService : IDisposable
 
             var result = new List<SidecarConversationMeta>();
             bool titleChanged = false;
+            bool projectChanged = false;
+            RefreshAntigravityProjectsMapIfNeeded();
             foreach (var c in arr.EnumerateArray())
             {
                 var id = c.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
@@ -233,10 +444,21 @@ public sealed class SessionHistoryService : IDisposable
                     }
                 }
 
+                var projName = ResolveAntigravityProjectName(projId);
+                if (!string.IsNullOrEmpty(projName))
+                {
+                    if (!_agConvProjectCache.TryGetValue(id, out var oldProj) || oldProj != projName)
+                    {
+                        _agConvProjectCache[id] = projName;
+                        projectChanged = true;
+                    }
+                }
+
                 result.Add(new SidecarConversationMeta(id, title, summary, runState, upd, crt, projId));
             }
 
             if (titleChanged) SaveAgTitleCache();
+            if (projectChanged) SaveAgProjectCache();
             _lastSidecarList = result;
             _lastSidecarFetchUtc = DateTime.UtcNow;
             return result;
@@ -361,6 +583,33 @@ public sealed class SessionHistoryService : IDisposable
                 }
                 string preview = FormatLatestLine(lastRole, lastText);
 
+                string projectName = ResolveAntigravityProjectName(c.ProjectId);
+                if (string.IsNullOrEmpty(projectName) && _agConvProjectCache.TryGetValue(c.Id, out var cachedProj))
+                {
+                    projectName = cachedProj;
+                }
+
+                // 精确计算最新回复时间并统一为标准毫秒级 UTC ISO，防止仅改名/打开旧会话或纳秒位数差异破坏排序
+                string effectiveUpdatedAt;
+                long tailMs = ParseIsoToUtcMs(tail?.UpdatedAtIso);
+                long apiMs = ParseIsoToUtcMs(c.UpdateTime);
+                if (status is "running" or "cancelling")
+                {
+                    effectiveUpdatedAt = MaxIso(act?.UpdatedAt, c.UpdateTime, tail?.UpdatedAtIso, c.CreateTime);
+                }
+                else if (tailMs > 0)
+                {
+                    // 反重力完成回复时 state.updateTime 通常比 step.created_at 晚几秒~几分钟；
+                    // 若 apiUpdateTime 落后或超出 5 分钟（例如仅重命名旧会话），以真实最新消息时间为准
+                    effectiveUpdatedAt = (apiMs >= tailMs && (apiMs - tailMs) <= 5 * 60 * 1000L)
+                        ? NormalizeUtcIso(c.UpdateTime)
+                        : NormalizeUtcIso(tail!.UpdatedAtIso);
+                }
+                else
+                {
+                    effectiveUpdatedAt = NormalizeUtcIso(!string.IsNullOrEmpty(c.UpdateTime) ? c.UpdateTime : c.CreateTime);
+                }
+
                 items.Add(new SessionListItem
                 {
                     Id = c.Id,
@@ -369,8 +618,8 @@ public sealed class SessionHistoryService : IDisposable
                     Title = title,
                     Status = status,
                     StatusLabel = statusLabel,
-                    Project = "",
-                    UpdatedAt = !string.IsNullOrEmpty(c.UpdateTime) ? c.UpdateTime : (!string.IsNullOrEmpty(tail?.UpdatedAtIso) ? tail!.UpdatedAtIso : c.CreateTime),
+                    Project = projectName,
+                    UpdatedAt = effectiveUpdatedAt,
                     LastMessageRole = lastRole,
                     LastMessageText = lastText,
                     Preview = preview
@@ -422,6 +671,10 @@ public sealed class SessionHistoryService : IDisposable
 
                     string lastRole = tail?.LastRole ?? "user";
                     string lastText = !string.IsNullOrWhiteSpace(tail?.LastText) ? tail!.LastText : MonitorHelpers.FirstLine(quick.FirstPrompt, 100);
+                    string offlineProj = _agConvProjectCache.TryGetValue(convId, out var cp) ? cp : "";
+                    string offlineUpdatedAt = status is "running" or "cancelling"
+                        ? MaxIso(act?.UpdatedAt, tail?.UpdatedAtIso, NormalizeUtcIso(null, cand.MtimeUtc))
+                        : NormalizeUtcIso(tail?.UpdatedAtIso, cand.MtimeUtc);
 
                     items.Add(new SessionListItem
                     {
@@ -431,10 +684,8 @@ public sealed class SessionHistoryService : IDisposable
                         Title = title,
                         Status = status,
                         StatusLabel = statusLabel,
-                        Project = "",
-                        UpdatedAt = !string.IsNullOrEmpty(tail?.UpdatedAtIso)
-                            ? tail!.UpdatedAtIso
-                            : new DateTimeOffset(new FileInfo(transcriptPath).LastWriteTimeUtc).ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                        Project = offlineProj,
+                        UpdatedAt = offlineUpdatedAt,
                         LastMessageRole = lastRole,
                         LastMessageText = lastText,
                         Preview = FormatLatestLine(lastRole, lastText)
@@ -444,12 +695,46 @@ public sealed class SessionHistoryService : IDisposable
             catch { }
         }
 
-        // 将运行中会话置顶，其余按更新时间倒序
+        // 将正在执行中的会话置顶，其余严格按最新回复/消息的 UTC 毫秒时间戳倒序排列
         return items
-            .OrderByDescending(x => x.Status is "running" or "cancelling" ? 2 : (x.Status == "waiting" ? 1 : 0))
-            .ThenByDescending(x => x.UpdatedAt, StringComparer.Ordinal)
+            .OrderByDescending(x => x.Status is "running" or "cancelling" ? 1 : 0)
+            .ThenByDescending(x => ParseIsoToUtcMs(x.UpdatedAt))
             .Take(limit)
             .ToList();
+    }
+
+    private Dictionary<string, (string Path, DateTime MtimeUtc)> ScanAllCodexRolloutFiles(string sessionsDir)
+    {
+        var map = new Dictionary<string, (string Path, DateTime MtimeUtc)>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(sessionsDir)) return map;
+
+        void Walk(string dir)
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir, "*.jsonl"))
+                {
+                    var m = CodexRolloutUuidRegex.Match(Path.GetFileName(file));
+                    if (!m.Success) continue;
+                    var id = m.Groups[1].Value;
+                    DateTime mtimeUtc;
+                    try { mtimeUtc = File.GetLastWriteTimeUtc(file); } catch { continue; }
+                    if (!map.TryGetValue(id, out var existing) || mtimeUtc > existing.MtimeUtc)
+                    {
+                        map[id] = (file, mtimeUtc);
+                        _codexRolloutPathCache[id] = file;
+                    }
+                }
+                foreach (var sub in Directory.EnumerateDirectories(dir))
+                {
+                    Walk(sub);
+                }
+            }
+            catch { }
+        }
+
+        Walk(sessionsDir);
+        return map;
     }
 
     private List<SessionListItem> ListCodexSessions(int limit, Dictionary<string, ActiveSession> activeMap)
@@ -502,18 +787,24 @@ public sealed class SessionHistoryService : IDisposable
             }
         }
 
+        // 关键修复：Codex 的 session_index.jsonl 仅在创建/改名时写 updated_at，后续续聊不会更新它；
+        // 因此先极速扫描 ~/.codex/sessions 下的真实 rollout 文件 mtime，确保按真实最新回复时间排序！
         var sessionsDir = Path.Combine(codexHome, "sessions");
+        var rolloutMap = ScanAllCodexRolloutFiles(sessionsDir);
+
         var orderedEntries = byId
             .Select(kv =>
             {
                 activeMap.TryGetValue($"codex:{kv.Key}", out var act);
-                var upd = !string.IsNullOrEmpty(act?.UpdatedAt) && string.CompareOrdinal(act.UpdatedAt, kv.Value.UpdatedAt) > 0
-                    ? act.UpdatedAt
-                    : kv.Value.UpdatedAt;
-                return (Id: kv.Key, Meta: kv.Value, Active: act, UpdatedAt: upd);
+                rolloutMap.TryGetValue(kv.Key, out var rInfo);
+                string rolloutMtimeIso = !string.IsNullOrEmpty(rInfo.Path)
+                    ? NormalizeUtcIso(null, rInfo.MtimeUtc)
+                    : "";
+                string candidateUpd = MaxIso(act?.UpdatedAt, rolloutMtimeIso, kv.Value.UpdatedAt);
+                return (Id: kv.Key, Meta: kv.Value, Active: act, RolloutMtimeIso: rolloutMtimeIso, SortMs: ParseIsoToUtcMs(candidateUpd), UpdatedAt: candidateUpd);
             })
             .OrderByDescending(x => x.Active != null ? 1 : 0)
-            .ThenByDescending(x => x.UpdatedAt, StringComparer.Ordinal)
+            .ThenByDescending(x => x.SortMs)
             .Take(limit)
             .ToList();
 
@@ -565,6 +856,12 @@ public sealed class SessionHistoryService : IDisposable
             string lastRole = tail?.LastRole ?? "";
             string lastText = tail?.LastText ?? "";
 
+            string finalUpdatedAt = status is "running" or "cancelling"
+                ? MaxIso(act?.UpdatedAt, tail?.UpdatedAtIso, entry.RolloutMtimeIso, entry.UpdatedAt)
+                : (!string.IsNullOrEmpty(tail?.UpdatedAtIso)
+                    ? NormalizeUtcIso(tail!.UpdatedAtIso)
+                    : MaxIso(entry.RolloutMtimeIso, entry.UpdatedAt));
+
             items.Add(new SessionListItem
             {
                 Id = id,
@@ -574,7 +871,7 @@ public sealed class SessionHistoryService : IDisposable
                 Status = status,
                 StatusLabel = statusLabel,
                 Project = project,
-                UpdatedAt = entry.UpdatedAt,
+                UpdatedAt = finalUpdatedAt,
                 LastMessageRole = lastRole,
                 LastMessageText = lastText,
                 Preview = FormatLatestLine(lastRole, lastText)
@@ -583,7 +880,7 @@ public sealed class SessionHistoryService : IDisposable
 
         return items
             .OrderByDescending(x => x.Status is "running" or "cancelling" ? 1 : 0)
-            .ThenByDescending(x => x.UpdatedAt, StringComparer.Ordinal)
+            .ThenByDescending(x => ParseIsoToUtcMs(x.UpdatedAt))
             .ToList();
     }
 
@@ -760,12 +1057,14 @@ public sealed class SessionHistoryService : IDisposable
                             {
                                 lastRole = "assistant";
                                 lastText = MonitorHelpers.ToPlainPreview(trimmed, 100);
+                                if (!string.IsNullOrEmpty(ca)) lastTs = NormalizeUtcIso(ca, fi.LastWriteTimeUtc);
                                 if (!isRecentFile || sawStopAll) break;
                             }
                             else if (hasAsk)
                             {
                                 lastRole = "assistant";
                                 lastText = "正在等待你的确认与回复";
+                                if (!string.IsNullOrEmpty(ca)) lastTs = NormalizeUtcIso(ca, fi.LastWriteTimeUtc);
                                 break;
                             }
                         }
@@ -774,9 +1073,13 @@ public sealed class SessionHistoryService : IDisposable
                     {
                         if (lastRole == "")
                         {
-                            var clean = ExtractCleanAntigravityUserText(content, preferLastRequest: true);
+                            var rawClean = ExtractCleanAntigravityUserText(content, preferLastRequest: true);
+                            var (clean, attPreview) = StripMobileAttachmentBlockForPreview(rawClean);
                             lastRole = "user";
-                            lastText = string.IsNullOrWhiteSpace(clean) ? "（发送了图片）" : MonitorHelpers.FirstLine(clean, 100);
+                            lastText = !string.IsNullOrWhiteSpace(clean)
+                                ? MonitorHelpers.FirstLine(clean, 100)
+                                : (!string.IsNullOrWhiteSpace(attPreview) ? attPreview : "（发送了图片）");
+                            if (!string.IsNullOrEmpty(ca)) lastTs = NormalizeUtcIso(ca, fi.LastWriteTimeUtc);
                         }
                         // 回溯至本轮起点即停止，不跨轮误算更早轮次的残留任务
                         break;
@@ -888,6 +1191,7 @@ public sealed class SessionHistoryService : IDisposable
                     using var doc = JsonDocument.Parse(line);
                     var entry = doc.RootElement;
                     string entryType = entry.TryGetProperty("type", out var etEl) ? (etEl.GetString() ?? "") : "";
+                    string entryTs = entry.TryGetProperty("timestamp", out var tsEl) ? (tsEl.GetString() ?? "") : "";
                     if (!entry.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object) continue;
                     string pType = payload.TryGetProperty("type", out var ptEl) ? (ptEl.GetString() ?? "") : "";
 
@@ -902,6 +1206,7 @@ public sealed class SessionHistoryService : IDisposable
                             {
                                 lastRole = "assistant";
                                 lastText = MonitorHelpers.ToPlainPreview(msg, 100);
+                                if (!string.IsNullOrEmpty(entryTs)) lastTs = NormalizeUtcIso(entryTs, fi.LastWriteTimeUtc);
                             }
                         }
                         else if (pType is "turn_aborted" or "task_aborted" or "turn_cancelled")
@@ -934,15 +1239,20 @@ public sealed class SessionHistoryService : IDisposable
                             {
                                 lastRole = "assistant";
                                 lastText = MonitorHelpers.ToPlainPreview(aText, 100);
+                                if (!string.IsNullOrEmpty(entryTs)) lastTs = NormalizeUtcIso(entryTs, fi.LastWriteTimeUtc);
                             }
                         }
                         else if (role == "user")
                         {
-                            var (uText, uImgs) = ExtractCodexUserContentQuick(payload);
-                            if (!string.IsNullOrWhiteSpace(uText) || uImgs > 0)
+                            var (uTextRaw, uImgs) = ExtractCodexUserContentQuick(payload);
+                            var (uText, attPreview) = StripMobileAttachmentBlockForPreview(uTextRaw);
+                            if (!string.IsNullOrWhiteSpace(uText) || !string.IsNullOrWhiteSpace(attPreview) || uImgs > 0)
                             {
                                 lastRole = "user";
-                                lastText = string.IsNullOrWhiteSpace(uText) ? "（发送了图片）" : MonitorHelpers.FirstLine(uText, 100);
+                                lastText = !string.IsNullOrWhiteSpace(uText)
+                                    ? MonitorHelpers.FirstLine(uText, 100)
+                                    : (!string.IsNullOrWhiteSpace(attPreview) ? attPreview : "（发送了图片）");
+                                if (!string.IsNullOrEmpty(entryTs)) lastTs = NormalizeUtcIso(entryTs, fi.LastWriteTimeUtc);
                             }
                         }
                     }
@@ -956,6 +1266,11 @@ public sealed class SessionHistoryService : IDisposable
             diskStatus = !string.IsNullOrEmpty(terminalKind)
                 ? terminalKind
                 : (lastRole == "assistant" ? "completed" : "idle");
+
+            if (diskStatus == "running" && IsCodexStoppedByUserAfter != null && IsCodexStoppedByUserAfter(sessionId, fi.LastWriteTimeUtc))
+            {
+                diskStatus = "cancelled";
+            }
         }
         catch { }
 
@@ -1096,8 +1411,9 @@ public sealed class SessionHistoryService : IDisposable
         var transcriptPath = Path.Combine(convDir, ".system_generated", "logs", "transcript.jsonl");
         var fullTranscriptPath = Path.Combine(convDir, ".system_generated", "logs", "transcript_full.jsonl");
 
-        // 同步最新官方标题
+        // 同步最新官方标题与工作空间名称
         string title = "";
+        string projectName = "";
         string runState = "RUN_STATE_IDLE";
         string updatedAt = "";
         var sidecarList = await FetchAntigravitySidecarConversationsAsync(120, forceRefresh: false);
@@ -1107,10 +1423,15 @@ public sealed class SessionHistoryService : IDisposable
             title = matched.Title;
             runState = matched.RunState;
             updatedAt = matched.UpdateTime;
+            projectName = ResolveAntigravityProjectName(matched.ProjectId);
         }
         else if (_agTitleCache.TryGetValue(convId, out var cachedTitle))
         {
             title = cachedTitle;
+        }
+        if (string.IsNullOrEmpty(projectName) && _agConvProjectCache.TryGetValue(convId, out var cachedProjName))
+        {
+            projectName = cachedProjName;
         }
 
         if (!File.Exists(transcriptPath))
@@ -1126,7 +1447,8 @@ public sealed class SessionHistoryService : IDisposable
                     Title = string.IsNullOrWhiteSpace(title) ? $"反重力会话 {convId[..Math.Min(8, convId.Length)]}" : title,
                     Status = runState == "RUN_STATE_RUNNING" ? "running" : "idle",
                     StatusLabel = runState == "RUN_STATE_RUNNING" ? "运行中" : "空闲",
-                    UpdatedAt = updatedAt
+                    Project = projectName,
+                    UpdatedAt = NormalizeUtcIso(updatedAt)
                 },
                 totalMessages = 0,
                 truncated = false,
@@ -1275,11 +1597,13 @@ public sealed class SessionHistoryService : IDisposable
                 FlushPendingAi();
                 turnIndex++;
 
-                var cleanReq = ExtractCleanAntigravityUserText(effectiveContent);
+                var rawReq = ExtractCleanAntigravityUserText(effectiveContent);
+                var imgs = new List<ChatImageRef>();
+                var files = new List<ChatFileRef>();
+                var cleanReq = ExtractMobileUploadedAttachments(rawReq, convDir, imgs, files);
                 if (string.IsNullOrEmpty(inferredFirstPrompt) && !string.IsNullOrWhiteSpace(cleanReq))
                     inferredFirstPrompt = cleanReq;
 
-                var imgs = new List<ChatImageRef>();
                 foreach (var uri in step.MediaUris)
                 {
                     var imgRef = RegisterFileMedia(uri, convDir);
@@ -1291,18 +1615,22 @@ public sealed class SessionHistoryService : IDisposable
                     if (imgRef != null && !imgs.Any(x => x.Id == imgRef.Id)) imgs.Add(imgRef);
                 }
 
-                if (string.IsNullOrWhiteSpace(cleanReq) && imgs.Count == 0) continue;
+                if (string.IsNullOrWhiteSpace(cleanReq) && imgs.Count == 0 && files.Count == 0) continue;
 
+                string fallbackLabel = files.Count > 0 && imgs.Count == 0
+                    ? $"[文件] {files[0].Name}"
+                    : (imgs.Count > 0 ? "（发送了图片）" : "");
                 messages.Add(new ChatMessageItem
                 {
                     Id = $"u_{step.StepIdx}",
                     Role = "user",
                     TurnIndex = turnIndex,
                     Timestamp = step.CreatedAt,
-                    Text = string.IsNullOrWhiteSpace(cleanReq) ? "（发送了图片）" : MonitorHelpers.ClampConclusion(cleanReq, MaxMessageTextChars),
-                    Preview = MonitorHelpers.FirstLine(cleanReq, 120),
+                    Text = string.IsNullOrWhiteSpace(cleanReq) ? (imgs.Count > 0 || files.Count > 0 ? "" : fallbackLabel) : MonitorHelpers.ClampConclusion(cleanReq, MaxMessageTextChars),
+                    Preview = string.IsNullOrWhiteSpace(cleanReq) ? fallbackLabel : MonitorHelpers.FirstLine(cleanReq, 120),
                     Status = "normal",
-                    Images = imgs
+                    Images = imgs,
+                    Files = files
                 });
                 continue;
             }
@@ -1394,8 +1722,8 @@ public sealed class SessionHistoryService : IDisposable
                 Title = title,
                 Status = finalStatus,
                 StatusLabel = finalStatusLabel,
-                Project = "",
-                UpdatedAt = updatedAt
+                Project = projectName,
+                UpdatedAt = NormalizeUtcIso(updatedAt)
             },
             totalMessages = totalCount,
             truncated = isTruncated,
@@ -1595,21 +1923,27 @@ public sealed class SessionHistoryService : IDisposable
                         string role = payload.TryGetProperty("role", out var rEl) ? (rEl.GetString() ?? "") : "";
                         if (role == "user")
                         {
-                            var (userText, userImages) = ExtractCodexUserContent(payload, rolloutPath, curLine);
-                            if (string.IsNullOrWhiteSpace(userText) && userImages.Count == 0) continue;
+                            var (rawUserText, userImages) = ExtractCodexUserContent(payload, rolloutPath, curLine);
+                            var userFiles = new List<ChatFileRef>();
+                            var userText = ExtractMobileUploadedAttachments(rawUserText, cwd, userImages, userFiles);
+                            if (string.IsNullOrWhiteSpace(userText) && userImages.Count == 0 && userFiles.Count == 0) continue;
 
                             FlushPendingCodexAi();
                             turnIndex++;
+                            string fallbackLabel = userFiles.Count > 0 && userImages.Count == 0
+                                ? $"[文件] {userFiles[0].Name}"
+                                : "（发送了图片）";
                             messages.Add(new ChatMessageItem
                             {
                                 Id = $"u_{curLine}",
                                 Role = "user",
                                 TurnIndex = turnIndex,
                                 Timestamp = ts,
-                                Text = string.IsNullOrWhiteSpace(userText) ? "（发送了图片）" : MonitorHelpers.ClampConclusion(userText, MaxMessageTextChars),
-                                Preview = MonitorHelpers.FirstLine(userText, 120),
+                                Text = string.IsNullOrWhiteSpace(userText) ? (userImages.Count > 0 || userFiles.Count > 0 ? "" : fallbackLabel) : MonitorHelpers.ClampConclusion(userText, MaxMessageTextChars),
+                                Preview = string.IsNullOrWhiteSpace(userText) ? fallbackLabel : MonitorHelpers.FirstLine(userText, 120),
                                 Status = "normal",
-                                Images = userImages
+                                Images = userImages,
+                                Files = userFiles
                             });
                             continue;
                         }
@@ -1997,6 +2331,99 @@ public sealed class SessionHistoryService : IDisposable
             }
         }
         return string.Join("\n", parts).Trim();
+    }
+
+    private string ExtractMobileUploadedAttachments(
+        string rawText,
+        string baseDir,
+        List<ChatImageRef> targetImages,
+        List<ChatFileRef> targetFiles)
+    {
+        if (string.IsNullOrWhiteSpace(rawText) || !rawText.Contains("[来自手机上传的附件]", StringComparison.Ordinal))
+            return rawText;
+
+        var blockMatch = MobileAttachmentBlockRegex.Match(rawText);
+        if (!blockMatch.Success) return rawText;
+
+        var blockBody = blockMatch.Groups[1].Value;
+        foreach (Match lineMatch in MobileAttachmentLineRegex.Matches(blockBody))
+        {
+            var kind = lineMatch.Groups[1].Value.Trim();
+            var name = lineMatch.Groups[2].Value.Trim();
+            var sizeText = lineMatch.Groups[3].Value.Trim();
+            var path = lineMatch.Groups[4].Value.Trim();
+
+            if (kind == "图片")
+            {
+                var imgRef = RegisterFileMedia(path, baseDir);
+                if (imgRef != null)
+                {
+                    if (!targetImages.Any(x => x.Id == imgRef.Id))
+                    {
+                        targetImages.Add(new ChatImageRef
+                        {
+                            Id = imgRef.Id,
+                            Name = string.IsNullOrWhiteSpace(name) ? imgRef.Name : name,
+                            Mime = imgRef.Mime
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            long sizeBytes = 0;
+            try
+            {
+                if (File.Exists(path)) sizeBytes = new FileInfo(path).Length;
+            }
+            catch { }
+
+            targetFiles.Add(new ChatFileRef
+            {
+                Name = name,
+                Size = sizeBytes,
+                SizeText = sizeText,
+                Mime = ""
+            });
+        }
+
+        var cleaned = rawText[..blockMatch.Index].Trim();
+        if (cleaned is "请查看我通过手机上传的附件并处理。" or "请查看以下来自手机上传的附件文件并处理。")
+        {
+            cleaned = "";
+        }
+        return cleaned;
+    }
+
+    private static (string CleanText, string AttachmentPreview) StripMobileAttachmentBlockForPreview(string rawText)
+    {
+        if (string.IsNullOrWhiteSpace(rawText) || !rawText.Contains("[来自手机上传的附件]", StringComparison.Ordinal))
+            return (rawText, "");
+
+        var blockMatch = MobileAttachmentBlockRegex.Match(rawText);
+        if (!blockMatch.Success) return (rawText, "");
+
+        string firstPreview = "";
+        int count = 0;
+        foreach (Match m in MobileAttachmentLineRegex.Matches(blockMatch.Groups[1].Value))
+        {
+            count++;
+            if (string.IsNullOrEmpty(firstPreview))
+            {
+                firstPreview = $"[{m.Groups[1].Value.Trim()}] {m.Groups[2].Value.Trim()}";
+            }
+        }
+        if (count > 1 && !string.IsNullOrEmpty(firstPreview))
+        {
+            firstPreview += $" 等 {count} 个附件";
+        }
+
+        var cleaned = rawText[..blockMatch.Index].Trim();
+        if (cleaned is "请查看我通过手机上传的附件并处理。" or "请查看以下来自手机上传的附件文件并处理。")
+        {
+            cleaned = "";
+        }
+        return (cleaned, firstPreview);
     }
 
     private static string ExtractCleanAntigravityUserText(string raw, bool preferLastRequest = false)

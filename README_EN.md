@@ -27,13 +27,16 @@ When running long-horizon coding or research tasks in **Antigravity** or **Codex
 
 ## Key Features
 
-- **Zero LLM Token Cost**: Pure incremental local transcript/rollout log parsing with adaptive backward scanning and background-task/subagent lifecycle tracking.
+- **Zero LLM Token Cost**: Pure incremental local transcript/rollout log parsing with adaptive backward scanning, exact latest-reply sorting, Antigravity & Codex workspace badges, and background-task/subagent lifecycle tracking.
 - **Native Chat-Style Companion App**: Separate active-running and recent sections, exact desktop conversation titles, collapsible assistant turns & tool steps, and on-demand compressed image viewing.
-- **Bidirectional Remote Reply (Opt-In Master Switch)**: Disabled by default; when enabled on PC, reply directly to Antigravity (via the included Sidecar plugin) and Codex Desktop (`codex queue --resume` with non-Git `codex exec resume --skip-git-repo-check` fallback).
+- **Remote Reply, Unlimited Streaming Attachments & Live Execution Control (Opt-In Switch)**:
+  - Disabled by default; when enabled on PC, reply directly to Antigravity (via the included Sidecar plugin) and Codex Desktop (`codex queue --resume` with `codex exec resume --skip-git-repo-check` fallback);
+  - **Unlimited Streaming Attachments**: Send multiple images (EXIF-corrected & resized) and arbitrary files (PDF, docs, code, archives) over true 64 KB binary streaming with zero per-file cap; cloud relay deletes staged files immediately after PC pull, and Codex images route through native `codex exec resume --image`;
+  - **Mid-Run Steer & Stop Control**: Inject/queue steer instructions while a session is running, or stop running tasks via an inline confirmation bar (hard-kills PC-managed Codex runs; dispatches high-priority stop instructions to Antigravity / Codex Desktop).
 - **LAN Direct & Self-Hosted Cloud Relay**:
   - **LAN Mode**: Zero cloud bandwidth, automatic UDP host/port discovery on the same Wi-Fi.
   - **Cloud Mode**: Self-hostable low-traffic multi-user relay (Windows portable EXE, Node.js, or Docker; 45-second SSE heartbeats and on-demand chat history).
-- **Ultra-Lightweight Android Client**: Pure Java 17 + Android SDK 35 with zero third-party dependencies (`~67 KB` APK).
+- **Ultra-Lightweight Android Client**: Pure Java 17 + Android SDK 35 with zero third-party dependencies (`~80 KB` APK).
 
 ## Quick Start
 

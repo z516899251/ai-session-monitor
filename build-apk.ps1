@@ -1,8 +1,8 @@
-# AI 会话哨兵 —— 一键编译并正式签名 Android APK
+﻿# AI 会话哨兵 —— 一键编译并正式签名 Android APK
 param(
     [string]$JavaHome = "",
     [string]$AndroidHome = "",
-    [string]$OutputName = "AI会话哨兵-v2.5.0.apk"
+    [string]$OutputName = "AI会话哨兵-v2.7.0.apk"
 )
 $ErrorActionPreference = 'Stop'
 

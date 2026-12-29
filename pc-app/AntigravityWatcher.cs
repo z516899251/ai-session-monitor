@@ -47,6 +47,7 @@ public sealed class AntigravityWatcher
     private readonly Func<string> _getBrainDir;
     private readonly Func<bool> _getNotifyAskQuestion;
     private readonly Func<string, string?>? _getCachedTitle;
+    private readonly Func<string, string?>? _getCachedProject;
     private readonly Action<TaskEvent> _onEvent;
     private readonly Action<string> _log;
     private readonly HttpClient _httpClient;
@@ -74,11 +75,13 @@ public sealed class AntigravityWatcher
         Func<bool> getNotifyAskQuestion,
         Action<TaskEvent> onEvent,
         Action<string> log,
-        Func<string, string?>? getCachedTitle = null)
+        Func<string, string?>? getCachedTitle = null,
+        Func<string, string?>? getCachedProject = null)
     {
         _getBrainDir = getBrainDir;
         _getNotifyAskQuestion = getNotifyAskQuestion;
         _getCachedTitle = getCachedTitle;
+        _getCachedProject = getCachedProject;
         _onEvent = onEvent;
         _log = log;
         _startedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -234,6 +237,7 @@ public sealed class AntigravityWatcher
                 }
 
                 var title = ResolveConversationTitle(convId, tracker);
+                var project = _getCachedProject?.Invoke(convId) ?? "";
                 var apiState = _apiMeta.TryGetValue(convId, out var meta) ? meta : null;
 
                 // 综合判断运行态：
@@ -262,7 +266,7 @@ public sealed class AntigravityWatcher
                         SessionName = title,
                         Status = isCancelling ? "cancelling" : "running",
                         StatusLabel = isCancelling ? "正在中止" : "运行中",
-                        Project = "",
+                        Project = project,
                         StartedAt = tracker.CurrentTurnStartedAtIso ?? MonitorHelpers.NowIso(),
                         UpdatedAt = tracker.LastEventAtIso ?? MonitorHelpers.NowIso(),
                         IsSelfMonitor = IsSelfMonitorInGrace(convId)
@@ -412,7 +416,7 @@ public sealed class AntigravityWatcher
             StatusLabel = statusLabel,
             Conclusion = conclusion,
             Preview = preview,
-            Project = "",
+            Project = _getCachedProject?.Invoke(convId) ?? "",
             DurationMs = durationMs,
             Timestamp = MonitorHelpers.NowIso()
         });

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Web;
@@ -25,6 +26,17 @@ public sealed class CloudRelayServer : IDisposable
     private const int HeartbeatIntervalMs = 45000;
     private const long PcOfflineThresholdMs = 240_000; // 4 分钟无心跳判定电脑离线
     private const long StaleChannelExpireMs = 30L * 24 * 3600 * 1000; // 30 天无任何活跃自动回收
+    private const long StagedUploadTtlMs = 15L * 60 * 1000; // 暂存附件 15 分钟未被拉取自动清理
+
+    private sealed record StagedUploadRecord(
+        string UploadId,
+        string Token,
+        string TempPath,
+        string FileName,
+        string Mime,
+        long Size,
+        bool IsImage,
+        long CreatedMs);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -91,6 +103,17 @@ public sealed class CloudRelayServer : IDisposable
         public string Error { get; init; } = "";
     }
 
+    private sealed class ControlAckPayload
+    {
+        public bool Ok { get; init; }
+        public int StatusCode { get; init; } = 200;
+        public string Action { get; init; } = "";
+        public string Mode { get; init; } = "";
+        public string Status { get; init; } = "";
+        public string Message { get; init; } = "";
+        public string Error { get; init; } = "";
+    }
+
     private sealed class RpcRelayPayload
     {
         public int StatusCode { get; init; } = 200;
@@ -121,6 +144,7 @@ public sealed class CloudRelayServer : IDisposable
         public ConcurrentDictionary<Guid, SseClient> SseClients { get; } = new();
         public ConcurrentDictionary<Guid, SseClient> PcStreams { get; } = new();
         public ConcurrentDictionary<string, TaskCompletionSource<ReplyAckPayload>> PendingReplies { get; } = new(StringComparer.Ordinal);
+        public ConcurrentDictionary<string, TaskCompletionSource<ControlAckPayload>> PendingControls { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, TaskCompletionSource<RpcRelayPayload>> PendingRpcs { get; } = new(StringComparer.Ordinal);
 
         public RelayChannel(string token) => Token = token;
@@ -145,15 +169,20 @@ public sealed class CloudRelayServer : IDisposable
         public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
         public string Body { get; init; } = "";
         public int RawBodyBytes { get; init; }
+        public byte[] InitialBodyBytes { get; init; } = Array.Empty<byte>();
+        public long? ContentLength { get; init; }
+        public bool IsChunked { get; init; }
         public IPAddress RemoteAddress { get; init; } = IPAddress.Loopback;
     }
 
     public string DataDir { get; }
     private string ConfigPath => Path.Combine(DataDir, "relay-config.json");
     private string StatePath => Path.Combine(DataDir, "relay-channels.json");
+    private string TmpUploadsDir => Path.Combine(DataDir, "tmp_uploads");
 
     public RelayConfig Config { get; private set; }
     private readonly ConcurrentDictionary<string, RelayChannel> _channels = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, StagedUploadRecord> _stagedUploads = new(StringComparer.Ordinal);
     private readonly object _persistLock = new();
 
     private TcpListener? _listener;
@@ -372,6 +401,7 @@ public sealed class CloudRelayServer : IDisposable
 
         _startedAtMs = RelayHelpers.NowMs();
         _cts = new CancellationTokenSource();
+        ResetTmpUploadsDir();
 
         // 正式服务对外提供连接，测试时只绑定回环网卡。
         var bindAddress = loopbackOnly ? IPAddress.Loopback : IPAddress.Any;
@@ -384,6 +414,7 @@ public sealed class CloudRelayServer : IDisposable
         _heartbeatTimer = new System.Threading.Timer(_ => _ = SendHeartbeatsAsync(), null, HeartbeatIntervalMs, HeartbeatIntervalMs);
         _saveTimer = new System.Threading.Timer(_ =>
         {
+            CleanupExpiredStagedUploads();
             if (_stateDirty) SavePersistedStateNow();
         }, null, 15000, 15000);
 
@@ -417,9 +448,21 @@ public sealed class CloudRelayServer : IDisposable
             {
                 if (ch.PendingReplies.TryRemove(kv.Key, out var tcs)) tcs.TrySetCanceled();
             }
+            foreach (var kv in ch.PendingControls.ToArray())
+            {
+                if (ch.PendingControls.TryRemove(kv.Key, out var tcs)) tcs.TrySetCanceled();
+            }
             foreach (var kv in ch.PendingRpcs.ToArray())
             {
                 if (ch.PendingRpcs.TryRemove(kv.Key, out var tcs)) tcs.TrySetCanceled();
+            }
+        }
+
+        foreach (var kv in _stagedUploads.ToArray())
+        {
+            if (_stagedUploads.TryRemove(kv.Key, out var rec))
+            {
+                TryDeleteFileQuietly(rec.TempPath);
             }
         }
 
@@ -450,9 +493,21 @@ public sealed class CloudRelayServer : IDisposable
         {
             if (ch.PendingReplies.TryRemove(kv.Key, out var tcs)) tcs.TrySetCanceled();
         }
+        foreach (var kv in ch.PendingControls.ToArray())
+        {
+            if (ch.PendingControls.TryRemove(kv.Key, out var tcs)) tcs.TrySetCanceled();
+        }
         foreach (var kv in ch.PendingRpcs.ToArray())
         {
             if (ch.PendingRpcs.TryRemove(kv.Key, out var tcs)) tcs.TrySetCanceled();
+        }
+        foreach (var kv in _stagedUploads.ToArray())
+        {
+            if (string.Equals(kv.Value.Token, token, StringComparison.Ordinal) &&
+                _stagedUploads.TryRemove(kv.Key, out var rec))
+            {
+                TryDeleteFileQuietly(rec.TempPath);
+            }
         }
         SavePersistedStateNow();
         EmitLog($"已释放识别码频道：{RelayHelpers.MaskToken(token)}（原绑定主机：{ch.PcHostName}）");
@@ -637,6 +692,13 @@ public sealed class CloudRelayServer : IDisposable
                 return;
             }
 
+            // 5.2.5 PC 上行：回传会话控制（停止执行）结果
+            if (req.Method == "POST" && req.Path == "/relay/control-ack")
+            {
+                await HandlePcControlAckAsync(stream, req, token, ct);
+                return;
+            }
+
             // 5.3 PC 上行：回传按需拉取数据（会话列表 / 聊天时间线 / 压缩图片）
             if (req.Method == "POST" && req.Path == "/relay/rpc-response")
             {
@@ -648,6 +710,13 @@ public sealed class CloudRelayServer : IDisposable
             if (req.Method == "POST" && req.Path == "/relay/pc-offline")
             {
                 await HandlePcOfflineAsync(stream, req, token, ct);
+                return;
+            }
+
+            // 5.5 PC 下行：流式拉取手机暂存的二进制附件（阅后即焚，不限单文件大小）
+            if (req.Method == "GET" && req.Path == "/relay/upload")
+            {
+                await HandlePcDownloadUploadAsync(stream, req, token, ct);
                 return;
             }
 
@@ -677,10 +746,24 @@ public sealed class CloudRelayServer : IDisposable
                 return;
             }
 
-            // 6.1 手机端：向您的电脑指定会话发送远程回复指令（阻塞等待电脑回执，最长 22 秒）
+            // 6.0.5 手机端：流式上传二进制附件暂存到云中继（64 KB 缓冲区直写磁盘，无单文件大小限制）
+            if (req.Method == "POST" && req.Path == "/api/upload")
+            {
+                await HandleClientUploadAsync(stream, req, token, ct);
+                return;
+            }
+
+            // 6.1 手机端：向您的电脑指定会话发送远程回复指令（含可选附件列表与中途插话标记）
             if (req.Method == "POST" && req.Path == "/api/reply")
             {
                 await HandleClientReplyAsync(stream, req, token, ct);
+                return;
+            }
+
+            // 6.2 手机端：控制正在执行会话的状态（停止执行）
+            if (req.Method == "POST" && req.Path == "/api/session/control")
+            {
+                await HandleClientControlAsync(stream, req, token, ct);
                 return;
             }
 
@@ -1245,6 +1328,9 @@ public sealed class CloudRelayServer : IDisposable
         string sessionId = "";
         string sessionName = "";
         string message = "";
+        bool steer = false;
+        var attachments = new List<object>();
+        var uploadIds = new List<string>();
 
         try
         {
@@ -1254,6 +1340,22 @@ public sealed class CloudRelayServer : IDisposable
             sessionId = r.TryGetProperty("sessionId", out var sidEl) ? (sidEl.GetString()?.Trim() ?? "") : "";
             sessionName = r.TryGetProperty("sessionName", out var snEl) ? (snEl.GetString()?.Trim() ?? "") : "";
             message = r.TryGetProperty("message", out var mEl) ? (mEl.GetString()?.Trim() ?? "") : "";
+            steer = r.TryGetProperty("steer", out var stEl) && stEl.ValueKind == JsonValueKind.True;
+            if (r.TryGetProperty("attachments", out var attEl) && attEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in attEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string upId = item.TryGetProperty("uploadId", out var uEl) ? (uEl.GetString()?.Trim() ?? "") : "";
+                    if (string.IsNullOrEmpty(upId)) continue;
+                    string aName = item.TryGetProperty("name", out var nEl) ? (nEl.GetString()?.Trim() ?? "attachment.bin") : "attachment.bin";
+                    string aMime = item.TryGetProperty("mime", out var miEl) ? (miEl.GetString()?.Trim() ?? "application/octet-stream") : "application/octet-stream";
+                    long aSize = item.TryGetProperty("size", out var szEl) && szEl.TryGetInt64(out var sz) ? sz : 0;
+                    bool aImg = item.TryGetProperty("isImage", out var imEl) && imEl.ValueKind == JsonValueKind.True;
+                    uploadIds.Add(upId);
+                    attachments.Add(new { uploadId = upId, name = aName, mime = aMime, size = aSize, isImage = aImg });
+                }
+            }
         }
         catch
         {
@@ -1271,7 +1373,7 @@ public sealed class CloudRelayServer : IDisposable
             await WriteJsonAsync(stream, 400, new { ok = false, error = "缺少目标会话 ID" }, null, ct);
             return;
         }
-        if (string.IsNullOrEmpty(message))
+        if (string.IsNullOrEmpty(message) && attachments.Count == 0)
         {
             await WriteJsonAsync(stream, 400, new { ok = false, error = "回复内容不能为空" }, null, ct);
             return;
@@ -1279,6 +1381,11 @@ public sealed class CloudRelayServer : IDisposable
         if (message.Length > 16000)
         {
             await WriteJsonAsync(stream, 400, new { ok = false, error = "回复内容过长（最多 16000 字）" }, null, ct);
+            return;
+        }
+        if (attachments.Count > 20)
+        {
+            await WriteJsonAsync(stream, 400, new { ok = false, error = "单条回复最多附带 20 个附件" }, null, ct);
             return;
         }
 
@@ -1308,6 +1415,17 @@ public sealed class CloudRelayServer : IDisposable
             return;
         }
 
+        foreach (var upId in uploadIds)
+        {
+            if (!_stagedUploads.TryGetValue(upId, out var staged) ||
+                !string.Equals(staged.Token, token, StringComparison.Ordinal) ||
+                !File.Exists(staged.TempPath))
+            {
+                await WriteJsonAsync(stream, 400, new { ok = false, error = "暂存附件已过期或不存在，请重新选择上传" }, ch, ct);
+                return;
+            }
+        }
+
         string replyId = Guid.NewGuid().ToString("N")[..12];
         var tcs = new TaskCompletionSource<ReplyAckPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
         ch.PendingReplies[replyId] = tcs;
@@ -1319,6 +1437,8 @@ public sealed class CloudRelayServer : IDisposable
             sessionId,
             sessionName,
             message,
+            steer,
+            attachments,
             timestamp = RelayHelpers.NowIso()
         };
         var frame = FormatSseFrame("reply_command", cmdObj, null);
@@ -1333,12 +1453,14 @@ public sealed class CloudRelayServer : IDisposable
             return;
         }
 
-        EmitLog($"转发手机远程回复 {RelayHelpers.MaskToken(token)} → [{source}] {sessionId[..Math.Min(8, sessionId.Length)]}…");
+        string attNote = attachments.Count > 0 ? $"（含 {attachments.Count} 个附件）" : "";
+        EmitLog($"转发手机远程回复 {RelayHelpers.MaskToken(token)} → [{source}] {sessionId[..Math.Min(8, sessionId.Length)]}…{attNote}");
 
+        int timeoutSec = attachments.Count > 0 ? 180 : 22;
         try
         {
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            waitCts.CancelAfter(TimeSpan.FromSeconds(22));
+            waitCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
             var ack = await tcs.Task.WaitAsync(waitCts.Token);
 
             int code = ack.Ok ? 200 : (ack.StatusCode >= 400 ? ack.StatusCode : 502);
@@ -1360,9 +1482,413 @@ public sealed class CloudRelayServer : IDisposable
             {
                 ok = false,
                 replyId,
-                error = "等待电脑端执行回复超时（22秒），请检查电脑端状态"
+                error = $"等待电脑端执行回复超时（{timeoutSec}秒），请检查电脑端状态"
             }, ch, ct);
         }
+    }
+
+    private async Task HandleClientControlAsync(NetworkStream stream, HttpReq req, string token, CancellationToken ct)
+    {
+        string source = "";
+        string sessionId = "";
+        string sessionName = "";
+        string action = "";
+
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(req.Body) ? "{}" : req.Body);
+            var r = doc.RootElement;
+            source = r.TryGetProperty("source", out var sEl) ? (sEl.GetString()?.Trim() ?? "") : "";
+            sessionId = r.TryGetProperty("sessionId", out var sidEl) ? (sidEl.GetString()?.Trim() ?? "") : "";
+            sessionName = r.TryGetProperty("sessionName", out var snEl) ? (snEl.GetString()?.Trim() ?? "") : "";
+            action = r.TryGetProperty("action", out var aEl) ? (aEl.GetString()?.Trim().ToLowerInvariant() ?? "") : "";
+        }
+        catch
+        {
+            await WriteJsonAsync(stream, 400, new { ok = false, error = "请求体 JSON 格式无效" }, null, ct);
+            return;
+        }
+
+        if (source is not ("antigravity" or "codex"))
+        {
+            await WriteJsonAsync(stream, 400, new { ok = false, error = "不支持的会话来源类型" }, null, ct);
+            return;
+        }
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            await WriteJsonAsync(stream, 400, new { ok = false, error = "缺少目标会话 ID" }, null, ct);
+            return;
+        }
+        if (action != "stop")
+        {
+            await WriteJsonAsync(stream, 400, new { ok = false, error = $"不支持的控制动作：{action}" }, null, ct);
+            return;
+        }
+
+        if (!_channels.TryGetValue(token, out var ch))
+        {
+            await WriteJsonAsync(stream, 503, new { ok = false, error = "未匹配到在线电脑，请核对云配对码是否一致" }, null, ct);
+            return;
+        }
+
+        RecordTraffic(ch, req.RawBodyBytes, 0);
+
+        var pcStream = ch.PcStreams.Values.FirstOrDefault();
+        if (pcStream == null)
+        {
+            await WriteJsonAsync(stream, 503, new { ok = false, error = "您的电脑当前离线或未开启云推送，无法执行控制操作" }, ch, ct);
+            return;
+        }
+
+        bool replyEnabled;
+        lock (ch.Sync) { replyEnabled = ch.RemoteReplyEnabled; }
+        if (!replyEnabled)
+        {
+            await WriteJsonAsync(stream, 403, new { ok = false, error = "电脑端未开启「允许手机远程回复」开关，请先在电脑端勾选开启" }, ch, ct);
+            return;
+        }
+
+        string controlId = Guid.NewGuid().ToString("N")[..12];
+        var tcs = new TaskCompletionSource<ControlAckPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ch.PendingControls[controlId] = tcs;
+
+        var frame = FormatSseFrame("control_command", new
+        {
+            controlId,
+            source,
+            sessionId,
+            sessionName,
+            action,
+            timestamp = RelayHelpers.NowIso()
+        }, null);
+        var (sentOk, written) = await pcStream.SendRawAsync(frame, ct);
+        RecordTraffic(ch, 0, written);
+
+        if (!sentOk)
+        {
+            ch.PendingControls.TryRemove(controlId, out _);
+            RemovePcStream(ch, pcStream.Id);
+            await WriteJsonAsync(stream, 503, new { ok = false, error = "向您的电脑下发控制指令失败，连接已断开" }, ch, ct);
+            return;
+        }
+
+        EmitLog($"转发手机停止控制 {RelayHelpers.MaskToken(token)} → [{source}] {sessionId[..Math.Min(8, sessionId.Length)]}…");
+
+        try
+        {
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            waitCts.CancelAfter(TimeSpan.FromSeconds(22));
+            var ack = await tcs.Task.WaitAsync(waitCts.Token);
+
+            int code = ack.Ok ? 200 : (ack.StatusCode >= 400 ? ack.StatusCode : 502);
+            await WriteJsonAsync(stream, code, new
+            {
+                ok = ack.Ok,
+                controlId,
+                source,
+                sessionId,
+                action = string.IsNullOrEmpty(ack.Action) ? action : ack.Action,
+                mode = ack.Mode,
+                status = ack.Status,
+                message = ack.Message,
+                error = ack.Error
+            }, ch, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            ch.PendingControls.TryRemove(controlId, out _);
+            await WriteJsonAsync(stream, 504, new
+            {
+                ok = false,
+                controlId,
+                error = "等待电脑端执行停止控制超时（22秒）"
+            }, ch, ct);
+        }
+    }
+
+    private async Task HandlePcControlAckAsync(NetworkStream stream, HttpReq req, string token, CancellationToken ct)
+    {
+        if (!_channels.TryGetValue(token, out var ch))
+        {
+            await WriteJsonAsync(stream, 404, new { ok = false, error = "Channel not found" }, null, ct);
+            return;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(req.Body) ? "{}" : req.Body);
+            var r = doc.RootElement;
+            string pcId = r.TryGetProperty("pcId", out var pEl) ? (pEl.GetString()?.Trim() ?? "") : "";
+            if (!CheckOrBindOwner(ch, pcId, "", out var conflictHost))
+            {
+                await WriteJsonAsync(stream, 409, new { ok = false, conflict = true, ownerHost = conflictHost, error = "识别码冲突" }, null, ct);
+                return;
+            }
+
+            RecordTraffic(ch, req.RawBodyBytes, 0);
+
+            string controlId = r.TryGetProperty("controlId", out var idEl) ? (idEl.GetString()?.Trim() ?? "") : "";
+            bool ok = r.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+            int statusCode = r.TryGetProperty("statusCode", out var scEl) && scEl.TryGetInt32(out var sc) ? sc : (ok ? 200 : 502);
+            string action = r.TryGetProperty("action", out var aEl) ? (aEl.GetString() ?? "") : "";
+            string mode = r.TryGetProperty("mode", out var mEl) ? (mEl.GetString() ?? "") : "";
+            string status = r.TryGetProperty("status", out var stEl) ? (stEl.GetString() ?? "") : "";
+            string message = r.TryGetProperty("message", out var msgEl) ? (msgEl.GetString() ?? "") : "";
+            string error = r.TryGetProperty("error", out var errEl) ? (errEl.GetString() ?? "") : "";
+
+            bool resolved = false;
+            if (!string.IsNullOrEmpty(controlId) && ch.PendingControls.TryRemove(controlId, out var tcs))
+            {
+                resolved = tcs.TrySetResult(new ControlAckPayload
+                {
+                    Ok = ok,
+                    StatusCode = statusCode,
+                    Action = action,
+                    Mode = mode,
+                    Status = status,
+                    Message = message,
+                    Error = error
+                });
+            }
+
+            await WriteJsonAsync(stream, 200, new { ok = true, resolved }, ch, ct);
+        }
+        catch (Exception ex)
+        {
+            await WriteJsonAsync(stream, 400, new { ok = false, error = ex.Message }, ch, ct);
+        }
+    }
+
+    private async Task HandleClientUploadAsync(NetworkStream stream, HttpReq req, string token, CancellationToken ct)
+    {
+        if (!_channels.TryGetValue(token, out var ch))
+        {
+            await WriteJsonAsync(stream, 503, new { ok = false, error = "未匹配到在线电脑，请核对云配对码是否一致" }, null, ct);
+            return;
+        }
+
+        if (ch.PcStreams.IsEmpty)
+        {
+            await WriteJsonAsync(stream, 503, new { ok = false, error = "您的电脑当前离线或未开启云推送，无法上传附件" }, ch, ct);
+            return;
+        }
+
+        bool replyEnabled;
+        lock (ch.Sync) { replyEnabled = ch.RemoteReplyEnabled; }
+        if (!replyEnabled)
+        {
+            await WriteJsonAsync(stream, 403, new { ok = false, error = "电脑端未开启「允许手机远程回复」开关，请先在电脑端勾选开启" }, ch, ct);
+            return;
+        }
+
+        string rawName = req.Query.TryGetValue("name", out var qName) && !string.IsNullOrWhiteSpace(qName)
+            ? qName.Trim()
+            : (req.Headers.TryGetValue("x-file-name", out var hName) && !string.IsNullOrWhiteSpace(hName)
+                ? Uri.UnescapeDataString(hName).Trim()
+                : "attachment.bin");
+        string rawMime = req.Query.TryGetValue("mime", out var qMime) && !string.IsNullOrWhiteSpace(qMime)
+            ? qMime.Trim()
+            : (req.Headers.TryGetValue("x-file-mime", out var hMime) && !string.IsNullOrWhiteSpace(hMime)
+                ? hMime.Trim()
+                : (req.Headers.TryGetValue("content-type", out var ctHdr) ? ctHdr.Split(';')[0].Trim() : "application/octet-stream"));
+
+        if (req.Headers.TryGetValue("expect", out var expHdr) &&
+            expHdr.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+        {
+            var contBytes = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+            await stream.WriteAsync(contBytes, 0, contBytes.Length, ct);
+            await stream.FlushAsync(ct);
+        }
+
+        Directory.CreateDirectory(TmpUploadsDir);
+        string uploadId = "up_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(10)).ToLowerInvariant();
+        string partPath = Path.Combine(TmpUploadsDir, uploadId + ".part");
+        string finalPath = Path.Combine(TmpUploadsDir, uploadId + ".bin");
+
+        long totalBytes = 0;
+        try
+        {
+            await using (var fs = new FileStream(
+                partPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 65536,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                totalBytes = await CopyRequestBodyToStreamAsync(stream, req, fs, ct);
+                await fs.FlushAsync(ct);
+            }
+
+            if (totalBytes <= 0)
+            {
+                TryDeleteFileQuietly(partPath);
+                await WriteJsonAsync(stream, 400, new { ok = false, error = "上传文件为空（0 字节）" }, ch, ct);
+                return;
+            }
+
+            File.Move(partPath, finalPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteFileQuietly(partPath);
+            await WriteJsonAsync(stream, 400, new { ok = false, error = $"接收附件流失败：{ex.Message}" }, ch, ct);
+            return;
+        }
+
+        RecordTraffic(ch, totalBytes, 0);
+        bool isImage = IsRasterImage(rawName, rawMime);
+        var rec = new StagedUploadRecord(
+            uploadId,
+            token,
+            finalPath,
+            rawName,
+            rawMime,
+            totalBytes,
+            isImage,
+            RelayHelpers.NowMs());
+        _stagedUploads[uploadId] = rec;
+
+        EmitLog($"暂存手机附件 {RelayHelpers.MaskToken(token)}：{rawName}（{RelayHelpers.FormatBytes(totalBytes)}）");
+        StateUpdated?.Invoke();
+
+        await WriteJsonAsync(stream, 200, new
+        {
+            ok = true,
+            attachment = new
+            {
+                uploadId,
+                name = rawName,
+                mime = rawMime,
+                size = totalBytes,
+                isImage
+            }
+        }, ch, ct);
+    }
+
+    private async Task HandlePcDownloadUploadAsync(NetworkStream stream, HttpReq req, string token, CancellationToken ct)
+    {
+        if (!_channels.TryGetValue(token, out var ch))
+        {
+            await WriteJsonAsync(stream, 404, new { ok = false, error = "Channel not found" }, null, ct);
+            return;
+        }
+
+        req.Query.TryGetValue("pcId", out var pcId);
+        if (!string.IsNullOrWhiteSpace(pcId) && !CheckOrBindOwner(ch, pcId.Trim(), "", out var conflictHost))
+        {
+            await WriteJsonAsync(stream, 409, new { ok = false, conflict = true, ownerHost = conflictHost, error = "识别码冲突" }, null, ct);
+            return;
+        }
+
+        req.Query.TryGetValue("id", out var upId);
+        upId = (upId ?? "").Trim();
+        if (string.IsNullOrEmpty(upId) ||
+            !_stagedUploads.TryGetValue(upId, out var peek) ||
+            !string.Equals(peek.Token, token, StringComparison.Ordinal))
+        {
+            await WriteJsonAsync(stream, 404, new { ok = false, error = "暂存附件不存在或已过期" }, ch, ct);
+            return;
+        }
+
+        if (!_stagedUploads.TryRemove(upId, out var rec))
+        {
+            await WriteJsonAsync(stream, 404, new { ok = false, error = "暂存附件已被拉取或已清理" }, ch, ct);
+            return;
+        }
+
+        try
+        {
+            if (!File.Exists(rec.TempPath))
+            {
+                await WriteJsonAsync(stream, 404, new { ok = false, error = "暂存附件文件已不存在" }, ch, ct);
+                return;
+            }
+
+            var fi = new FileInfo(rec.TempPath);
+            long fileLen = fi.Length;
+            var headers =
+                "HTTP/1.1 200 OK\r\n" +
+                $"Content-Type: {(string.IsNullOrWhiteSpace(rec.Mime) ? "application/octet-stream" : rec.Mime)}\r\n" +
+                $"Content-Length: {fileLen}\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n";
+            var headerBytes = Encoding.ASCII.GetBytes(headers);
+            await stream.WriteAsync(headerBytes, 0, headerBytes.Length, ct);
+
+            await using var fs = new FileStream(
+                rec.TempPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 65536,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var buf = new byte[65536];
+            long sent = 0;
+            while (true)
+            {
+                int n = await fs.ReadAsync(buf, 0, buf.Length, ct);
+                if (n <= 0) break;
+                await stream.WriteAsync(buf, 0, n, ct);
+                sent += n;
+            }
+            await stream.FlushAsync(ct);
+
+            RecordTraffic(ch, 0, headerBytes.Length + sent);
+            EmitLog($"电脑已取走附件 {RelayHelpers.MaskToken(token)}：{rec.FileName}（{RelayHelpers.FormatBytes(sent)}，已自动焚毁暂存文件）");
+            StateUpdated?.Invoke();
+        }
+        finally
+        {
+            TryDeleteFileQuietly(rec.TempPath);
+        }
+    }
+
+    private void ResetTmpUploadsDir()
+    {
+        try
+        {
+            Directory.CreateDirectory(TmpUploadsDir);
+            foreach (var file in Directory.EnumerateFiles(TmpUploadsDir))
+            {
+                TryDeleteFileQuietly(file);
+            }
+        }
+        catch { }
+    }
+
+    private void CleanupExpiredStagedUploads()
+    {
+        long now = RelayHelpers.NowMs();
+        foreach (var kv in _stagedUploads.ToArray())
+        {
+            if (now - kv.Value.CreatedMs > StagedUploadTtlMs)
+            {
+                if (_stagedUploads.TryRemove(kv.Key, out var expired))
+                {
+                    TryDeleteFileQuietly(expired.TempPath);
+                }
+            }
+        }
+    }
+
+    private static void TryDeleteFileQuietly(string path)
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path);
+        }
+        catch { }
+    }
+
+    private static bool IsRasterImage(string fileName, string mime)
+    {
+        var m = (mime ?? "").Trim().ToLowerInvariant();
+        if (m.StartsWith("image/", StringComparison.Ordinal) && !m.Contains("svg", StringComparison.Ordinal))
+            return true;
+        var ext = Path.GetExtension((fileName ?? "").Trim()).ToLowerInvariant();
+        return ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp";
     }
 
     private async Task HandlePcReplyAckAsync(NetworkStream stream, HttpReq req, string token, CancellationToken ct)
@@ -1639,7 +2165,9 @@ public sealed class CloudRelayServer : IDisposable
                     enabled = pcOnline && ch.RemoteReplyEnabled,
                     antigravityReady = pcOnline && ch.RemoteReplyAgReady,
                     codexReady = pcOnline && ch.RemoteReplyCodexReady,
-                    channelReady = !ch.PcStreams.IsEmpty
+                    channelReady = !ch.PcStreams.IsEmpty,
+                    attachmentsSupported = true,
+                    controlSupported = true
                 },
                 traffic = new
                 {
@@ -1790,7 +2318,7 @@ public sealed class CloudRelayServer : IDisposable
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {bodyBytes.Length}\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Headers: Content-Type, X-Relay-Token, X-Monitor-Pin\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, X-Relay-Token, X-Monitor-Pin, X-File-Name, X-File-Mime\r\n" +
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
             $"Cache-Control: {cacheControl}\r\n" +
             "Connection: close\r\n\r\n";
@@ -1815,7 +2343,7 @@ public sealed class CloudRelayServer : IDisposable
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {bodyBytes.Length}\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Headers: Content-Type, X-Relay-Token, X-Monitor-Pin\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, X-Relay-Token, X-Monitor-Pin, X-File-Name, X-File-Mime\r\n" +
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n";
@@ -1879,21 +2407,41 @@ public sealed class CloudRelayServer : IDisposable
         }
 
         int bodyStart = headerEnd + 4;
-        var bodyStream = new MemoryStream();
-        if (allBytes.Length > bodyStart) bodyStream.Write(allBytes, bodyStart, allBytes.Length - bodyStart);
+        byte[] initialBodyBytes = allBytes.Length > bodyStart
+            ? allBytes[bodyStart..]
+            : Array.Empty<byte>();
 
-        string bodyText = "";
-        if (hdrs.TryGetValue("content-length", out var clStr) && int.TryParse(clStr, out int cl) && cl > 0)
+        long? parsedContentLength = null;
+        if (hdrs.TryGetValue("content-length", out var clStr) &&
+            long.TryParse(clStr.Trim(), out long clVal) && clVal >= 0)
         {
-            cl = Math.Min(cl, 4 * 1024 * 1024);
-            while (bodyStream.Length < cl)
+            parsedContentLength = clVal;
+        }
+        bool isChunked = hdrs.TryGetValue("transfer-encoding", out var teHdr) &&
+                         teHdr.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+
+        bool isRawStreamingUpload = method == "POST" && pathOnly == "/api/upload";
+        string bodyText = "";
+        int rawBodyLen = 0;
+
+        if (!isRawStreamingUpload)
+        {
+            var bodyStream = new MemoryStream();
+            if (initialBodyBytes.Length > 0) bodyStream.Write(initialBodyBytes, 0, initialBodyBytes.Length);
+
+            if (parsedContentLength.HasValue && parsedContentLength.Value > 0)
             {
-                int need = (int)Math.Min(chunk.Length, cl - bodyStream.Length);
-                int n = await stream.ReadAsync(chunk, 0, need, token);
-                if (n <= 0) break;
-                bodyStream.Write(chunk, 0, n);
+                long cl = Math.Min(parsedContentLength.Value, 4 * 1024 * 1024);
+                while (bodyStream.Length < cl)
+                {
+                    int need = (int)Math.Min(chunk.Length, cl - bodyStream.Length);
+                    int n = await stream.ReadAsync(chunk, 0, need, token);
+                    if (n <= 0) break;
+                    bodyStream.Write(chunk, 0, n);
+                }
+                bodyText = Encoding.UTF8.GetString(bodyStream.ToArray());
             }
-            bodyText = Encoding.UTF8.GetString(bodyStream.ToArray());
+            rawBodyLen = (int)bodyStream.Length;
         }
 
         var req = new HttpReq
@@ -1901,7 +2449,10 @@ public sealed class CloudRelayServer : IDisposable
             Method = method,
             Path = pathOnly,
             Body = bodyText,
-            RawBodyBytes = (int)bodyStream.Length,
+            RawBodyBytes = rawBodyLen,
+            InitialBodyBytes = isRawStreamingUpload ? initialBodyBytes : Array.Empty<byte>(),
+            ContentLength = parsedContentLength,
+            IsChunked = isChunked,
             RemoteAddress = remoteIp
         };
         foreach (var kv in hdrs) req.Headers[kv.Key] = kv.Value;
@@ -1914,6 +2465,155 @@ public sealed class CloudRelayServer : IDisposable
             }
         }
         return req;
+    }
+
+    private sealed class StreamingBodyReader
+    {
+        private readonly NetworkStream _stream;
+        private readonly byte[] _initial;
+        private int _initPos;
+        private readonly byte[] _buf = new byte[65536];
+        private int _bufPos;
+        private int _bufLen;
+
+        public StreamingBodyReader(NetworkStream stream, byte[] initial)
+        {
+            _stream = stream;
+            _initial = initial;
+        }
+
+        private async Task<int> FillBufferAsync(CancellationToken ct)
+        {
+            if (_bufPos < _bufLen) return _bufLen - _bufPos;
+            if (_initPos < _initial.Length)
+            {
+                int copy = Math.Min(_buf.Length, _initial.Length - _initPos);
+                Buffer.BlockCopy(_initial, _initPos, _buf, 0, copy);
+                _initPos += copy;
+                _bufPos = 0;
+                _bufLen = copy;
+                return copy;
+            }
+            using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            idleCts.CancelAfter(TimeSpan.FromSeconds(60));
+            int n = await _stream.ReadAsync(_buf, 0, _buf.Length, idleCts.Token);
+            _bufPos = 0;
+            _bufLen = Math.Max(0, n);
+            return _bufLen;
+        }
+
+        public async Task<string> ReadLineAsync(CancellationToken ct)
+        {
+            var sb = new StringBuilder(32);
+            while (sb.Length < 4096)
+            {
+                if (_bufPos >= _bufLen)
+                {
+                    int got = await FillBufferAsync(ct);
+                    if (got <= 0) throw new EndOfStreamException("分块上传流意外中断");
+                }
+                byte b = _buf[_bufPos++];
+                if (b == '\n')
+                {
+                    if (sb.Length > 0 && sb[^1] == '\r') sb.Length--;
+                    return sb.ToString();
+                }
+                sb.Append((char)b);
+            }
+            throw new InvalidOperationException("分块头部行过长");
+        }
+
+        public async Task CopyExactAsync(Stream dest, long count, CancellationToken ct)
+        {
+            long remaining = count;
+            while (remaining > 0)
+            {
+                if (_bufPos >= _bufLen)
+                {
+                    int got = await FillBufferAsync(ct);
+                    if (got <= 0) throw new EndOfStreamException("上传连接意外中断，文件未传输完整");
+                }
+                int take = (int)Math.Min(remaining, _bufLen - _bufPos);
+                await dest.WriteAsync(_buf, _bufPos, take, ct);
+                _bufPos += take;
+                remaining -= take;
+            }
+        }
+    }
+
+    private static async Task<long> CopyRequestBodyToStreamAsync(
+        NetworkStream stream,
+        HttpReq req,
+        Stream dest,
+        CancellationToken ct)
+    {
+        if (req.IsChunked)
+        {
+            var reader = new StreamingBodyReader(stream, req.InitialBodyBytes);
+            long total = 0;
+            while (true)
+            {
+                var line = await reader.ReadLineAsync(ct);
+                var hex = line.Split(';')[0].Trim();
+                if (!long.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out long chunkLen) || chunkLen < 0)
+                {
+                    throw new InvalidOperationException("分块上传编码格式无效");
+                }
+                if (chunkLen == 0)
+                {
+                    while (true)
+                    {
+                        var trailer = await reader.ReadLineAsync(ct);
+                        if (trailer.Length == 0) break;
+                    }
+                    break;
+                }
+                await reader.CopyExactAsync(dest, chunkLen, ct);
+                total += chunkLen;
+                await reader.ReadLineAsync(ct);
+            }
+            await dest.FlushAsync(ct);
+            return total;
+        }
+
+        if (req.ContentLength.HasValue)
+        {
+            long expected = req.ContentLength.Value;
+            if (expected <= 0) return 0;
+
+            long written = 0;
+            if (req.InitialBodyBytes.Length > 0)
+            {
+                int first = (int)Math.Min(expected, req.InitialBodyBytes.Length);
+                await dest.WriteAsync(req.InitialBodyBytes, 0, first, ct);
+                written += first;
+            }
+
+            var buf = new byte[65536];
+            while (written < expected)
+            {
+                int need = (int)Math.Min(buf.Length, expected - written);
+                using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                idleCts.CancelAfter(TimeSpan.FromSeconds(60));
+                int n = await stream.ReadAsync(buf, 0, need, idleCts.Token);
+                if (n <= 0)
+                {
+                    throw new EndOfStreamException("上传连接意外中断，文件未传输完整");
+                }
+                await dest.WriteAsync(buf, 0, n, ct);
+                written += n;
+            }
+            await dest.FlushAsync(ct);
+            return written;
+        }
+
+        if (req.InitialBodyBytes.Length > 0)
+        {
+            await dest.WriteAsync(req.InitialBodyBytes, 0, req.InitialBodyBytes.Length, ct);
+            await dest.FlushAsync(ct);
+            return req.InitialBodyBytes.Length;
+        }
+        return 0;
     }
 
     public void Dispose()

@@ -55,16 +55,27 @@ public sealed class MonitorEngine : IDisposable
             getNotifyAskQuestion: () => Config.NotifyAskQuestion,
             onEvent: e => HandleNewTaskEvent(e),
             log: EmitLog,
-            getCachedTitle: id => _historyService.TryGetCachedAntigravityTitle(id, out var t) ? t : null);
+            getCachedTitle: id => _historyService.TryGetCachedAntigravityTitle(id, out var t) ? t : null,
+            getCachedProject: id => _historyService.TryGetCachedAntigravityProject(id, out var p) ? p : null);
 
         _codexWatcher = new CodexWatcher(
             getCodexHome: () => MonitorHelpers.ResolveCodexHomeDir(Config),
             onEvent: e => HandleNewTaskEvent(e),
             log: EmitLog);
 
+        _historyService.IsCodexStoppedByUserAfter = (sid, mtimeUtc) => _codexWatcher.WasStoppedByUserAfter(sid, mtimeUtc);
+
         _cloudRelay = new CloudRelayUplink(Config.CloudRelay, () => Config.PcId, EmitLog);
         _httpServer = new MonitorHttpServer(this, EmitLog);
-        _replyService = new SessionReplyService(EmitLog, () => MonitorHelpers.ResolveCodexHomeDir(Config));
+        _replyService = new SessionReplyService(
+            EmitLog,
+            () => MonitorHelpers.ResolveCodexHomeDir(Config),
+            () => _isolated ? Path.Combine(Store.DataDir, "uploads") : SessionReplyService.GetDefaultUploadsDir(),
+            onCodexProcessKilled: sid =>
+            {
+                _codexWatcher.MarkStoppedByUser(sid);
+                BroadcastLiveStateNow();
+            });
         _httpServer.ClientsChanged += () => StateUpdated?.Invoke();
     }
 
@@ -173,8 +184,67 @@ public sealed class MonitorEngine : IDisposable
         StateUpdated?.Invoke();
     }
 
+    public Task<(bool Ok, ReplyAttachmentItem? Attachment, string Error)> SaveUploadedAttachmentAsync(
+        string fileName,
+        string mime,
+        Func<Stream, CancellationToken, Task<long>> writeBodyToStreamAsync,
+        CancellationToken ct = default)
+        => _replyService.SaveUploadedAttachmentAsync(fileName, mime, writeBodyToStreamAsync, ct);
+
+    public Task<SessionControlResult> HandleSessionControlAsync(SessionControlRequest req)
+        => _replyService.ExecuteControlAsync(req, Config.AllowRemoteReply);
+
+    public async Task<SessionControlResult> HandleSessionControlFromBodyAsync(string jsonBody)
+    {
+        SessionControlRequest? req = null;
+        try
+        {
+            req = JsonSerializer.Deserialize<SessionControlRequest>(
+                string.IsNullOrWhiteSpace(jsonBody) ? "{}" : jsonBody,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        }
+        catch { }
+
+        if (req == null)
+        {
+            return new SessionControlResult
+            {
+                Ok = false,
+                StatusCode = 400,
+                Error = "控制请求 JSON 格式无效"
+            };
+        }
+        return await HandleSessionControlAsync(req);
+    }
+
+    private void BroadcastLiveStateNow()
+    {
+        if (!_isRunning) return;
+        var active = GetCombinedActiveSessions();
+        var sources = BuildSourcesObject();
+        var rrCap = GetRemoteReplyCapability();
+        if (_httpServer.IsRunning)
+        {
+            _httpServer.BroadcastSse("active_update", new
+            {
+                activeSessions = active,
+                sources,
+                remoteReply = rrCap,
+                serverTime = MonitorHelpers.NowIso()
+            });
+        }
+        if (IsCloudMode)
+        {
+            _ = _cloudRelay.PushStateAsync(active, sources, Store.LatestSeq, rrCap);
+        }
+        StateUpdated?.Invoke();
+    }
+
     public Task<ReplyExecutionResult> HandleRemoteReplyAsync(ReplyCommandRequest req)
-        => _replyService.ExecuteReplyAsync(req, Config.AllowRemoteReply);
+        => _replyService.ExecuteReplyAsync(
+            req,
+            Config.AllowRemoteReply,
+            downloadCloudUploadAsync: _cloudRelay.DownloadStagedUploadToStreamAsync);
 
     public async Task<ReplyExecutionResult> HandleRemoteReplyFromBodyAsync(string jsonBody)
     {
@@ -245,7 +315,7 @@ public sealed class MonitorEngine : IDisposable
             EmitLog($"云推送模式已启动（云配对码：{Config.CloudRelay.Token}）");
             await _cloudRelay.PushStateAsync(GetCombinedActiveSessions(), BuildSourcesObject(), Store.LatestSeq, GetRemoteReplyCapability());
             _cloudRelay.StartHeartbeat(() => (GetCombinedActiveSessions(), BuildSourcesObject(), Store.LatestSeq, GetRemoteReplyCapability()));
-            _cloudRelay.StartCommandStream(HandleRemoteReplyAsync, HandleRpcTunnelRequestAsync, () => StateUpdated?.Invoke());
+            _cloudRelay.StartCommandStream(HandleRemoteReplyAsync, HandleRpcTunnelRequestAsync, () => StateUpdated?.Invoke(), HandleSessionControlAsync);
         }
         else
         {
@@ -548,7 +618,7 @@ public sealed class MonitorEngine : IDisposable
             {
                 await _cloudRelay.PushStateAsync(GetCombinedActiveSessions(), BuildSourcesObject(), Store.LatestSeq, GetRemoteReplyCapability());
                 _cloudRelay.StartHeartbeat(() => (GetCombinedActiveSessions(), BuildSourcesObject(), Store.LatestSeq, GetRemoteReplyCapability()));
-                _cloudRelay.StartCommandStream(HandleRemoteReplyAsync, HandleRpcTunnelRequestAsync, () => StateUpdated?.Invoke());
+                _cloudRelay.StartCommandStream(HandleRemoteReplyAsync, HandleRpcTunnelRequestAsync, () => StateUpdated?.Invoke(), HandleSessionControlAsync);
             }
             else
             {

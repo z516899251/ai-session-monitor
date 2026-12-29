@@ -75,6 +75,33 @@ public sealed class RemoteReplyCapability
 
     [JsonPropertyName("channelReady")]
     public bool ChannelReady { get; set; } = true;
+
+    [JsonPropertyName("attachmentsSupported")]
+    public bool AttachmentsSupported { get; set; } = true;
+
+    [JsonPropertyName("controlSupported")]
+    public bool ControlSupported { get; set; } = true;
+}
+
+public sealed class ReplyAttachmentItem
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("uploadId")]
+    public string UploadId { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("mime")]
+    public string Mime { get; set; } = "";
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
+
+    [JsonPropertyName("isImage")]
+    public bool IsImage { get; set; }
 }
 
 public sealed class ReplyCommandRequest
@@ -93,6 +120,61 @@ public sealed class ReplyCommandRequest
 
     [JsonPropertyName("message")]
     public string Message { get; set; } = "";
+
+    [JsonPropertyName("attachments")]
+    public List<ReplyAttachmentItem>? Attachments { get; set; }
+
+    [JsonPropertyName("steer")]
+    public bool Steer { get; set; }
+}
+
+public sealed class SessionControlRequest
+{
+    [JsonPropertyName("controlId")]
+    public string ControlId { get; set; } = "";
+
+    [JsonPropertyName("source")]
+    public string Source { get; set; } = "";
+
+    [JsonPropertyName("sessionId")]
+    public string SessionId { get; set; } = "";
+
+    [JsonPropertyName("sessionName")]
+    public string SessionName { get; set; } = "";
+
+    /// <summary>stop</summary>
+    [JsonPropertyName("action")]
+    public string Action { get; set; } = "";
+}
+
+public sealed class SessionControlResult
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("statusCode")]
+    public int StatusCode { get; set; } = 200;
+
+    [JsonPropertyName("source")]
+    public string Source { get; set; } = "";
+
+    [JsonPropertyName("sessionId")]
+    public string SessionId { get; set; } = "";
+
+    [JsonPropertyName("action")]
+    public string Action { get; set; } = "";
+
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = "";
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = "";
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = "";
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
 }
 
 public sealed class ReplyExecutionResult
@@ -170,6 +252,21 @@ public sealed class ChatImageRef
     public string Mime { get; set; } = "image/jpeg";
 }
 
+public sealed class ChatFileRef
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
+
+    [JsonPropertyName("sizeText")]
+    public string SizeText { get; set; } = "";
+
+    [JsonPropertyName("mime")]
+    public string Mime { get; set; } = "";
+}
+
 public sealed class ChatProcessStep
 {
     [JsonPropertyName("label")]
@@ -206,6 +303,9 @@ public sealed class ChatMessageItem
 
     [JsonPropertyName("images")]
     public List<ChatImageRef> Images { get; set; } = new();
+
+    [JsonPropertyName("files")]
+    public List<ChatFileRef> Files { get; set; } = new();
 
     [JsonPropertyName("processSteps")]
     public List<ChatProcessStep> ProcessSteps { get; set; } = new();
@@ -378,9 +478,18 @@ public sealed class EventStoreData
 
 public static partial class MonitorHelpers
 {
-    public const string AppVersion = "2.6.0";
+    public const string AppVersion = "2.8.0";
     public const int MaxConclusionChars = 24000;
     public const int MaxPreviewChars = 260;
+
+    public static string FormatByteSize(long bytes)
+    {
+        if (bytes < 0) return "0 B";
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024L * 1024L) return $"{bytes / 1024.0:0.#} KB";
+        if (bytes < 1024L * 1024L * 1024L) return $"{bytes / (1024.0 * 1024.0):0.##} MB";
+        return $"{bytes / (1024.0 * 1024.0 * 1024.0):0.##} GB";
+    }
 
     /// <summary>
     /// 规范化用户填写的自建云中继地址（自动去尾部斜杠；若未写协议头默认补 http://）

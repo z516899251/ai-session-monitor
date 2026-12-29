@@ -24,18 +24,20 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '2.4.0';
+const VERSION = '2.6.0';
 const PORT = Number(process.env.RELAY_PORT || 18767);
 const HOST = process.env.RELAY_HOST || '0.0.0.0';
 const CAP_MB = Number(process.env.RELAY_CAP_MB ?? 4500);
 const MIN_LEN = Number(process.env.RELAY_MIN_LEN || 6);
 const FIXED_TOKEN = String(process.env.RELAY_TOKEN || '').trim();
 const DATA_FILE = process.env.RELAY_DATA_FILE || path.join(__dirname, 'relay-channels.json');
+const TMP_UPLOADS_DIR = path.join(path.dirname(DATA_FILE), 'tmp_uploads');
 
 const MAX_EVENTS = 120;
 const HEARTBEAT_MS = 45000;
 const PC_OFFLINE_MS = 240000;
 const EXPIRE_MS = 30 * 24 * 3600 * 1000;
+const STAGED_UPLOAD_TTL_MS = 15 * 60 * 1000;
 
 const startedAt = Date.now();
 let trafficMonth = new Date().toISOString().slice(0, 7);
@@ -44,6 +46,30 @@ let monthlyBytesOut = 0;
 
 /** @type {Map<string, any>} */
 const channels = new Map();
+/** @type {Map<string, any>} */
+const stagedUploads = new Map();
+
+function tryUnlink(p) {
+  try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+}
+
+function resetTmpUploadsDir() {
+  try {
+    fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+    for (const f of fs.readdirSync(TMP_UPLOADS_DIR)) {
+      tryUnlink(path.join(TMP_UPLOADS_DIR, f));
+    }
+  } catch {}
+}
+
+function isRasterImage(fileName, mime) {
+  const m = String(mime || '').trim().toLowerCase();
+  if (m.startsWith('image/') && !m.includes('svg')) return true;
+  const ext = path.extname(String(fileName || '').trim()).toLowerCase();
+  return ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif' || ext === '.bmp';
+}
+
+resetTmpUploadsDir();
 
 function nowIso() {
   return new Date().toISOString();
@@ -92,6 +118,7 @@ function createChannel(token) {
     sseClients: new Set(),
     pcStreams: new Set(),
     pendingReplies: new Map(),
+    pendingControls: new Map(),
     pendingRpcs: new Map(),
   };
 }
@@ -211,7 +238,7 @@ function sendJson(res, code, obj, ch = null) {
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Relay-Token, X-Monitor-Pin',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Relay-Token, X-Monitor-Pin, X-File-Name, X-File-Mime',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Cache-Control': 'no-store',
   });
@@ -282,6 +309,8 @@ function buildClientState(ch, missedEvents = null) {
         antigravityReady: online && ch.remoteReplyAgReady,
         codexReady: online && ch.remoteReplyCodexReady,
         channelReady: ch.pcStreams.size > 0,
+        attachmentsSupported: true,
+        controlSupported: true,
       },
       traffic: {
         bytesIn: ch.bytesIn,
@@ -304,7 +333,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Content-Type, X-Relay-Token, X-Monitor-Pin',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Relay-Token, X-Monitor-Pin, X-File-Name, X-File-Mime',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     });
     res.end();
@@ -627,6 +656,43 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && pathname === '/relay/control-ack') {
+    const ch = channels.get(token);
+    if (!ch) {
+      sendJson(res, 404, { ok: false, error: 'Channel not found' });
+      return;
+    }
+    try {
+      const { body, bytes } = await readJsonBody(req);
+      const bind = checkOrBindOwner(ch, String(body.pcId || '').trim(), '');
+      if (!bind.ok) {
+        sendJson(res, 409, { ok: false, conflict: true, error: '识别码冲突' });
+        return;
+      }
+      monthlyBytesIn += bytes;
+      ch.bytesIn += bytes;
+      const controlId = String(body.controlId || '').trim();
+      const pending = ch.pendingControls.get(controlId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        ch.pendingControls.delete(controlId);
+        pending.resolve({
+          ok: Boolean(body.ok),
+          statusCode: Number(body.statusCode || (body.ok ? 200 : 502)),
+          action: String(body.action || ''),
+          mode: String(body.mode || ''),
+          status: String(body.status || ''),
+          message: String(body.message || ''),
+          error: String(body.error || ''),
+        });
+      }
+      sendJson(res, 200, { ok: true, resolved: Boolean(pending) }, ch);
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message }, ch);
+    }
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/relay/rpc-response') {
     const ch = channels.get(token);
     if (!ch) {
@@ -714,6 +780,161 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && pathname === '/relay/upload') {
+    const ch = channels.get(token);
+    if (!ch) {
+      sendJson(res, 404, { ok: false, error: 'Channel not found' });
+      return;
+    }
+    const pcId = String(urlObj.searchParams.get('pcId') || '').trim();
+    if (pcId) {
+      const bind = checkOrBindOwner(ch, pcId, '');
+      if (!bind.ok) {
+        sendJson(res, 409, { ok: false, conflict: true, ownerHost: bind.ownerHost, error: '识别码冲突' });
+        return;
+      }
+    }
+    const upId = String(urlObj.searchParams.get('id') || '').trim();
+    const rec = upId ? stagedUploads.get(upId) : null;
+    if (!rec || rec.token !== token) {
+      sendJson(res, 404, { ok: false, error: '暂存附件不存在或已过期' }, ch);
+      return;
+    }
+    stagedUploads.delete(upId);
+    if (!fs.existsSync(rec.tempPath)) {
+      sendJson(res, 404, { ok: false, error: '暂存附件文件已不存在' }, ch);
+      return;
+    }
+    const stat = fs.statSync(rec.tempPath);
+    res.writeHead(200, {
+      'Content-Type': rec.mime || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+    });
+    const rs = fs.createReadStream(rec.tempPath, { highWaterMark: 65536 });
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      tryUnlink(rec.tempPath);
+    };
+    rs.on('data', (chunk) => {
+      monthlyBytesOut += chunk.length;
+      ch.bytesOut += chunk.length;
+    });
+    rs.on('error', () => {
+      cleanup();
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: '读取暂存附件失败' }, ch);
+      else res.destroy();
+    });
+    res.on('finish', cleanup);
+    res.on('close', cleanup);
+    rs.pipe(res);
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/upload') {
+    const ch = channels.get(token);
+    if (!ch) {
+      sendJson(res, 503, { ok: false, error: '未匹配到在线电脑，请核对云配对码是否一致' });
+      return;
+    }
+    const pcRes = ch.pcStreams.values().next().value;
+    if (!pcRes || pcRes.writableEnded || pcRes.destroyed) {
+      sendJson(res, 503, { ok: false, error: '您的电脑当前离线或未开启云推送，无法上传附件' }, ch);
+      return;
+    }
+    if (!ch.remoteReplyEnabled) {
+      sendJson(res, 403, { ok: false, error: '电脑端未开启「允许手机远程回复」开关，请先在电脑端勾选开启' }, ch);
+      return;
+    }
+
+    let rawName = String(urlObj.searchParams.get('name') || '').trim();
+    if (!rawName && req.headers['x-file-name']) {
+      try { rawName = decodeURIComponent(String(req.headers['x-file-name'])).trim(); }
+      catch { rawName = String(req.headers['x-file-name']).trim(); }
+    }
+    if (!rawName) rawName = 'attachment.bin';
+
+    const rawMime = String(
+      urlObj.searchParams.get('mime') ||
+      req.headers['x-file-mime'] ||
+      String(req.headers['content-type'] || 'application/octet-stream').split(';')[0]
+    ).trim() || 'application/octet-stream';
+
+    fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+    const uploadId = `up_${crypto.randomBytes(10).toString('hex')}`;
+    const partPath = path.join(TMP_UPLOADS_DIR, `${uploadId}.part`);
+    const finalPath = path.join(TMP_UPLOADS_DIR, `${uploadId}.bin`);
+
+    req.setTimeout(60000, () => {
+      req.destroy(new Error('上传连接超时'));
+    });
+
+    const expectedLenHeader = req.headers['content-length'];
+    const expectedLen = expectedLenHeader !== undefined ? Number(expectedLenHeader) : null;
+    let totalBytes = 0;
+
+    try {
+      await new Promise((resolve, reject) => {
+        const ws = fs.createWriteStream(partPath, { highWaterMark: 65536 });
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          ws.destroy();
+          reject(err);
+        };
+        req.on('data', (chunk) => { totalBytes += chunk.length; });
+        req.on('aborted', () => fail(new Error('上传连接意外中断')));
+        req.on('error', fail);
+        ws.on('error', fail);
+        ws.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          if (expectedLen !== null && Number.isFinite(expectedLen) && expectedLen > 0 && totalBytes !== expectedLen) {
+            reject(new Error('上传连接意外中断，文件未传输完整'));
+            return;
+          }
+          resolve();
+        });
+        req.pipe(ws);
+      });
+
+      if (totalBytes <= 0) {
+        tryUnlink(partPath);
+        sendJson(res, 400, { ok: false, error: '上传文件为空（0 字节）' }, ch);
+        return;
+      }
+
+      fs.renameSync(partPath, finalPath);
+      monthlyBytesIn += totalBytes;
+      ch.bytesIn += totalBytes;
+
+      const isImage = isRasterImage(rawName, rawMime);
+      stagedUploads.set(uploadId, {
+        uploadId,
+        token,
+        tempPath: finalPath,
+        name: rawName,
+        mime: rawMime,
+        size: totalBytes,
+        isImage,
+        createdAt: Date.now(),
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        attachment: { uploadId, name: rawName, mime: rawMime, size: totalBytes, isImage },
+      }, ch);
+    } catch (e) {
+      tryUnlink(partPath);
+      sendJson(res, 400, { ok: false, error: `接收附件流失败：${e.message}` }, ch);
+    }
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/reply') {
     const ch = channels.get(token);
     if (!ch) {
@@ -728,6 +949,18 @@ const server = http.createServer(async (req, res) => {
       const sessionId = String(body.sessionId || '').trim();
       const sessionName = String(body.sessionName || '').trim();
       const message = String(body.message || '').trim();
+      const steer = Boolean(body.steer);
+      const attachments = Array.isArray(body.attachments)
+        ? body.attachments
+            .filter((a) => a && typeof a === 'object' && typeof a.uploadId === 'string' && a.uploadId.trim())
+            .map((a) => ({
+              uploadId: String(a.uploadId).trim(),
+              name: String(a.name || 'attachment.bin').trim(),
+              mime: String(a.mime || 'application/octet-stream').trim(),
+              size: Number(a.size || 0),
+              isImage: Boolean(a.isImage),
+            }))
+        : [];
 
       if (source !== 'antigravity' && source !== 'codex') {
         sendJson(res, 400, { ok: false, error: '不支持的会话来源类型' }, ch);
@@ -737,8 +970,12 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, error: '缺少目标会话 ID' }, ch);
         return;
       }
-      if (!message) {
+      if (!message && attachments.length === 0) {
         sendJson(res, 400, { ok: false, error: '回复内容不能为空' }, ch);
+        return;
+      }
+      if (attachments.length > 20) {
+        sendJson(res, 400, { ok: false, error: '单条回复最多附带 20 个附件' }, ch);
         return;
       }
 
@@ -752,12 +989,21 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      for (const att of attachments) {
+        const rec = stagedUploads.get(att.uploadId);
+        if (!rec || rec.token !== token || !fs.existsSync(rec.tempPath)) {
+          sendJson(res, 400, { ok: false, error: '暂存附件已过期或不存在，请重新选择上传' }, ch);
+          return;
+        }
+      }
+
+      const timeoutMs = attachments.length > 0 ? 180000 : 22000;
       const replyId = crypto.randomBytes(6).toString('hex');
       const ackPromise = new Promise((resolve) => {
         const timer = setTimeout(() => {
           ch.pendingReplies.delete(replyId);
-          resolve({ ok: false, statusCode: 504, error: '等待电脑端执行回复超时（22秒）' });
-        }, 22000);
+          resolve({ ok: false, statusCode: 504, error: `等待电脑端执行回复超时（${Math.round(timeoutMs / 1000)}秒）` });
+        }, timeoutMs);
         ch.pendingReplies.set(replyId, { resolve, timer });
       });
 
@@ -767,12 +1013,89 @@ const server = http.createServer(async (req, res) => {
         sessionId,
         sessionName,
         message,
+        steer,
+        attachments,
         timestamp: nowIso(),
       });
 
       const ack = await ackPromise;
       const code = ack.ok ? 200 : (ack.statusCode >= 400 ? ack.statusCode : 502);
       sendJson(res, code, { ok: ack.ok, replyId, source, sessionId, mode: ack.mode || '', message: ack.message || '', error: ack.error || '' }, ch);
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message }, ch);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/session/control') {
+    const ch = channels.get(token);
+    if (!ch) {
+      sendJson(res, 503, { ok: false, error: '未匹配到在线电脑，请核对云配对码是否一致' });
+      return;
+    }
+    try {
+      const { body, bytes } = await readJsonBody(req);
+      monthlyBytesIn += bytes;
+      ch.bytesIn += bytes;
+      const source = String(body.source || '').trim();
+      const sessionId = String(body.sessionId || '').trim();
+      const sessionName = String(body.sessionName || '').trim();
+      const action = String(body.action || '').trim().toLowerCase();
+
+      if (source !== 'antigravity' && source !== 'codex') {
+        sendJson(res, 400, { ok: false, error: '不支持的会话来源类型' }, ch);
+        return;
+      }
+      if (!sessionId) {
+        sendJson(res, 400, { ok: false, error: '缺少目标会话 ID' }, ch);
+        return;
+      }
+      if (action !== 'stop') {
+        sendJson(res, 400, { ok: false, error: `不支持的控制动作：${action}` }, ch);
+        return;
+      }
+
+      const pcRes = ch.pcStreams.values().next().value;
+      if (!pcRes || pcRes.writableEnded || pcRes.destroyed) {
+        sendJson(res, 503, { ok: false, error: '您的电脑当前离线或未开启云推送，无法执行控制操作' }, ch);
+        return;
+      }
+      if (!ch.remoteReplyEnabled) {
+        sendJson(res, 403, { ok: false, error: '电脑端未开启「允许手机远程回复」开关，请先在电脑端勾选开启' }, ch);
+        return;
+      }
+
+      const controlId = crypto.randomBytes(6).toString('hex');
+      const ackPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          ch.pendingControls.delete(controlId);
+          resolve({ ok: false, statusCode: 504, error: '等待电脑端执行停止控制超时（22秒）' });
+        }, 22000);
+        ch.pendingControls.set(controlId, { resolve, timer });
+      });
+
+      writeSseFrame(pcRes, ch, 'control_command', {
+        controlId,
+        source,
+        sessionId,
+        sessionName,
+        action,
+        timestamp: nowIso(),
+      });
+
+      const ack = await ackPromise;
+      const code = ack.ok ? 200 : (ack.statusCode >= 400 ? ack.statusCode : 502);
+      sendJson(res, code, {
+        ok: ack.ok,
+        controlId,
+        source,
+        sessionId,
+        action: ack.action || action,
+        mode: ack.mode || '',
+        status: ack.status || '',
+        message: ack.message || '',
+        error: ack.error || '',
+      }, ch);
     } catch (e) {
       sendJson(res, 400, { ok: false, error: e.message }, ch);
     }
@@ -844,6 +1167,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 setInterval(() => {
+  const now = Date.now();
+  for (const [id, rec] of Array.from(stagedUploads.entries())) {
+    if (now - rec.createdAt > STAGED_UPLOAD_TTL_MS) {
+      stagedUploads.delete(id);
+      tryUnlink(rec.tempPath);
+    }
+  }
   const ping = ':p\n\n';
   for (const ch of channels.values()) {
     for (const res of Array.from(ch.sseClients)) {

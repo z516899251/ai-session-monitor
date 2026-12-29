@@ -1319,14 +1319,244 @@
   }
   .md-content tr:last-child td { border-bottom: 0; }
 
-  /* 底部回复栏 */
+  /* 底部回复栏（支持图片/任意文件流式附件上传） */
   .reply-footer {
     flex: 0 0 auto;
+    position: relative;
     width: 100%;
     max-width: 100%;
     background: var(--surface);
     border-top: 1px solid var(--border);
     padding: 9px 12px 10px;
+  }
+  .attach-menu {
+    position: absolute;
+    left: 12px;
+    bottom: calc(100% + 8px);
+    z-index: 30;
+    min-width: 184px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 6px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .attach-menu.open { display: flex; }
+  .attach-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    border-radius: 9px;
+    padding: 9px 10px;
+    cursor: pointer;
+    text-align: left;
+    color: var(--text);
+  }
+  .attach-menu-item:active {
+    background: var(--surface-subtle);
+  }
+  .attach-menu-ico {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .attach-menu-ico.file {
+    background: #F3F4F6;
+    color: #374151;
+  }
+  .attach-menu-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.25;
+  }
+  .attach-menu-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+  .attach-tray {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 8px 8px 9px 2px;
+    margin-bottom: 2px;
+    width: 100%;
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+  }
+  .attach-tray::-webkit-scrollbar { display: none; }
+  .attach-draft-img {
+    position: relative;
+    width: 56px;
+    height: 56px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: #F3F4F6;
+    flex-shrink: 0;
+    overflow: visible;
+  }
+  .attach-draft-img img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 9px;
+    display: block;
+  }
+  .attach-draft-file {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 196px;
+    padding: 7px 26px 7px 9px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    flex-shrink: 0;
+  }
+  .attach-draft-file-ico {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .attach-draft-file-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .attach-draft-file-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .attach-draft-file-size {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+  .attach-rm-btn {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1.5px solid #FFFFFF;
+    background: #374151;
+    color: #FFFFFF;
+    font-size: 12px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .attach-draft-file .attach-rm-btn {
+    top: 50%;
+    right: 6px;
+    transform: translateY(-50%);
+    width: 18px;
+    height: 18px;
+    border: 0;
+    background: #E5E7EB;
+    color: #4B5563;
+  }
+  .reply-attach-btn {
+    flex: 0 0 auto;
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    border: 1px solid #D1D5DB;
+    background: var(--surface-subtle);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .reply-attach-btn.open {
+    background: var(--primary-soft);
+    border-color: var(--primary-border);
+    color: var(--primary);
+  }
+  .reply-attach-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  /* 聊天气泡内文件附件卡片 */
+  .chat-file-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    min-width: 0;
+  }
+  .chat-file-list:first-child { margin-top: 0; }
+  .chat-file-chip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.85);
+    border: 1px solid rgba(37, 99, 235, 0.16);
+    min-width: 0;
+  }
+  .chat-file-chip-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .chat-file-chip-meta {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .chat-file-chip-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chat-file-chip-size {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 1px;
   }
   .reply-live-bar {
     display: flex;
@@ -1353,6 +1583,82 @@
     color: var(--warn-text);
     border-color: var(--warn-border);
     font-weight: 500;
+  }
+  .reply-live-bar.err {
+    background: var(--danger-soft);
+    color: var(--danger);
+    border-color: var(--danger-border);
+    font-weight: 500;
+  }
+  .live-strip-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .live-stop-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--danger-border);
+    background: #FFFFFF;
+    color: var(--danger);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .live-stop-btn:active:not(:disabled) {
+    background: var(--danger-soft);
+  }
+  .live-stop-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .live-confirm-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .live-confirm-cancel {
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: #FFFFFF;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .live-confirm-ok {
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 0;
+    background: var(--danger);
+    color: #FFFFFF;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .steer-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--primary-soft);
+    color: var(--primary);
+    border: 1px solid var(--primary-border);
+    margin-right: 4px;
   }
   .reply-disabled-bar {
     text-align: center;
@@ -1694,7 +2000,7 @@
       <div class="card">
         <div class="check-row" style="padding-top:2px;padding-bottom:8px">
           <div style="min-width:0">
-            <div class="check-title">AI 会话哨兵 v2.5.0</div>
+            <div class="check-title">AI 会话哨兵 v2.7.0</div>
             <div class="check-desc">基于 GPL-3.0 协议完全免费开源 · 零付费墙</div>
           </div>
         </div>
@@ -1774,9 +2080,30 @@
       </button>
     </div>
   </div>
-  <div class="modal-body" id="detailModalBody"></div>
+  <div class="modal-body" id="detailModalBody" onclick="closeAttachMenu()"></div>
   <div class="reply-footer" id="detailReplyFooter">
+    <div class="attach-menu" id="attachMenu" onclick="event.stopPropagation()">
+      <button class="attach-menu-item" onclick="pickReplyAttachment('image')">
+        <span class="attach-menu-ico">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+        </span>
+        <div>
+          <div class="attach-menu-title">选择图片</div>
+          <div class="attach-menu-sub">截图 / 相册照片（多选）</div>
+        </div>
+      </button>
+      <button class="attach-menu-item" onclick="pickReplyAttachment('file')">
+        <span class="attach-menu-ico file">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        </span>
+        <div>
+          <div class="attach-menu-title">选择文件</div>
+          <div class="attach-menu-sub">PDF / 文档 / 代码 / 任意文件</div>
+        </div>
+      </button>
+    </div>
     <div id="detailLiveStrip"></div>
+    <div id="detailAttachTray"></div>
     <div id="detailReplyControl"></div>
   </div>
 </div>
@@ -1806,7 +2133,11 @@
     copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     fold: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>',
     unfold: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>',
-    send: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>'
+    send: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+    steer: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>',
+    stopSq: '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>',
+    attach: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+    fileDoc: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
   };
 
   let appState = {
@@ -1844,9 +2175,23 @@
   let foldedAiTurns = {};
   let expandedProcessBox = {};
   let pendingSentReplies = {};
+  let draftAttachments = []; // [{ localId, name, mime, size, isImage, thumbDataUrl }]
+  let attachMenuOpen = false;
+  let stopConfirmOpen = false;
+  let controlStopping = false;
+  let controlFeedback = null; // { kind: 'ok'|'err'|'warn', text, timer }
   let replySending = false;
   let hasFreshReplyNotice = false;
   let replyControlSignature = '';
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
 
   // 图片缓存池
   let mediaCache = {};
@@ -1860,10 +2205,16 @@
       .replace(/"/g, '&quot;');
   }
 
+  function parseIsoMs(iso) {
+    if (!iso) return 0;
+    const normalized = String(iso).trim().replace(/(\.\d{3})\d+(?=[Z+-]|$)/, '$1');
+    const ms = Date.parse(normalized);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
   function formatRelativeTime(iso) {
-    if (!iso) return '';
-    const ts = Date.parse(iso);
-    if (!Number.isFinite(ts)) return '';
+    const ts = parseIsoMs(iso);
+    if (!ts) return '';
     const d = new Date(ts);
     const pad = (n) => String(n).padStart(2, '0');
     const now = new Date();
@@ -1883,8 +2234,8 @@
   }
 
   function formatElapsedSince(iso) {
-    const ts = Date.parse(iso || '');
-    if (!Number.isFinite(ts)) return '执行中';
+    const ts = parseIsoMs(iso);
+    if (!ts) return '执行中';
     const diff = Math.max(0, Date.now() - ts);
     return `已执行 ${formatDuration(diff) || '0秒'}`;
   }
@@ -2289,7 +2640,7 @@
         statusLabel: stLbl,
         project: item.project || (act ? act.project : ''),
         startedAt: act ? (act.startedAt || '') : '',
-        updatedAt: (act && act.updatedAt && act.updatedAt > (item.updatedAt || '')) ? act.updatedAt : item.updatedAt
+        updatedAt: (act && parseIsoMs(act.updatedAt) > parseIsoMs(item.updatedAt)) ? act.updatedAt : item.updatedAt
       });
     }
 
@@ -2312,10 +2663,10 @@
     }
 
     merged.sort((a, b) => {
-      const ra = (a.status === 'running' || a.status === 'cancelling') ? 2 : (a.status === 'waiting' ? 1 : 0);
-      const rb = (b.status === 'running' || b.status === 'cancelling') ? 2 : (b.status === 'waiting' ? 1 : 0);
+      const ra = (a.status === 'running' || a.status === 'cancelling') ? 1 : 0;
+      const rb = (b.status === 'running' || b.status === 'cancelling') ? 1 : 0;
       if (ra !== rb) return rb - ra;
-      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+      return parseIsoMs(b.updatedAt) - parseIsoMs(a.updatedAt);
     });
     return merged;
   }
@@ -2425,10 +2776,12 @@
       trafficEl.textContent = '';
     }
 
-    // 1. 正在执行中的会话（跨双端合并，并切换活跃区容器高亮状态）
+    // 1. 正在执行中的会话（跨双端合并，按最新时间倒序）
     const combinedAll = [...agAll, ...cdxAll];
     const runningItems = pcOnline
-      ? combinedAll.filter((s) => s.status === 'running' || s.status === 'cancelling')
+      ? combinedAll
+          .filter((s) => s.status === 'running' || s.status === 'cancelling')
+          .sort((a, b) => parseIsoMs(b.updatedAt) - parseIsoMs(a.updatedAt))
       : [];
     document.getElementById('runningCount').textContent = String(runningItems.length);
     const liveBox = document.getElementById('liveSectionBox');
@@ -2449,11 +2802,11 @@
       runningBox.innerHTML = runningItems.map((s) => renderSessionItemCardHtml(s, true)).join('');
     }
 
-    // 2. 近期会话（双端按最新活跃时间合并展示最近 12 条，已执行中会话不重复或按活跃排）
+    // 2. 近期会话（双端严格按最新回复/消息的 UTC 毫秒时间倒序合并展示最近 12 条）
     const runningKeySet = new Set(runningItems.map((x) => chatSessionKey(x.source, x.id)));
     const recentItems = combinedAll
       .filter((s) => !runningKeySet.has(chatSessionKey(s.source, s.id)))
-      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+      .sort((a, b) => parseIsoMs(b.updatedAt) - parseIsoMs(a.updatedAt))
       .slice(0, 12);
 
     const recentBox = document.getElementById('recentSessionsList');
@@ -2476,8 +2829,8 @@
     activeSourceModal = source === 'codex' ? 'codex' : 'antigravity';
     document.getElementById('sourceModalSearch').value = '';
     document.getElementById('sourceModalSearch').placeholder = activeSourceModal === 'codex'
-      ? '搜索 Codex 会话名称、项目或消息…'
-      : '搜索反重力会话名称或消息…';
+      ? '搜索 Codex 会话名称、工作空间或消息…'
+      : '搜索反重力会话名称、工作空间或消息…';
     document.getElementById('sourceSessionsModal').classList.add('open');
     renderSourceSessionsModal();
     if (isPcEffectivelyOnline() && (!fullSessions.loadedOnce || Date.now() - lastAutoFetchAt > 12000)) {
@@ -2624,6 +2977,11 @@
     expandedProcessBox = {};
     hasFreshReplyNotice = false;
     replyControlSignature = '';
+    stopConfirmOpen = false;
+    controlStopping = false;
+    clearControlFeedback();
+    clearDraftAttachments();
+    closeAttachMenu();
 
     if (isTestSessionId(sessionId) && fallbackEvent) {
       activeChat.loading = false;
@@ -2710,12 +3068,16 @@
       const sk = chatSessionKey(activeChat.source, activeChat.sessionId);
       const pendingList = pendingSentReplies[sk] || [];
       if (pendingList.length > 0 && nextMsgs.length > 0) {
-        const recentUserTexts = new Set(
-          nextMsgs.filter((m) => m.role === 'user').slice(-4).map((m) => String(m.text || '').trim())
-        );
-        pendingSentReplies[sk] = pendingList.filter(
-          (p) => p.status !== 'sent' || !recentUserTexts.has(String(p.text || '').trim())
-        );
+        const recentUsers = nextMsgs.filter((m) => m.role === 'user').slice(-4);
+        const recentUserTexts = new Set(recentUsers.map((m) => String(m.text || '').trim()));
+        const recentHasMedia = recentUsers.some((m) => (m.images && m.images.length > 0) || (m.files && m.files.length > 0));
+        pendingSentReplies[sk] = pendingList.filter((p) => {
+          if (p.status !== 'sent') return true;
+          const pt = String(p.text || '').trim();
+          if (pt && recentUserTexts.has(pt)) return false;
+          if (!pt && recentHasMedia) return false;
+          return true;
+        });
       }
 
       activeChat.messages = nextMsgs;
@@ -2800,6 +3162,42 @@
     const text = found.text || '';
     if (hasNative) window.AndroidBridge.copyToClipboard(text);
     else if (navigator.clipboard) navigator.clipboard.writeText(text);
+  }
+
+  function renderFileChipsHtml(files) {
+    if (!Array.isArray(files) || files.length === 0) return '';
+    return `
+      <div class="chat-file-list">
+        ${files.map((f) => {
+          const sz = f.sizeText || formatByteSize(f.size);
+          return `
+            <div class="chat-file-chip">
+              <div class="chat-file-chip-ico">${ICO.fileDoc}</div>
+              <div class="chat-file-chip-meta">
+                <div class="chat-file-chip-name">${escHtml(f.name || '附件文件')}</div>
+                ${sz ? `<div class="chat-file-chip-size">${escHtml(sz)}</div>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  function renderLocalThumbGridHtml(localImages) {
+    if (!Array.isArray(localImages) || localImages.length === 0) return '';
+    const singleCls = localImages.length === 1 ? 'single' : '';
+    return `
+      <div class="chat-img-grid ${singleCls}">
+        ${localImages.map((img) => {
+          const inner = img.thumbDataUrl
+            ? `<img src="${img.thumbDataUrl}" alt="${escHtml(img.name || '图片')}" />`
+            : `<div class="chat-img-placeholder">${escHtml(img.name || '图片')}</div>`;
+          const caption = img.name ? `<div class="chat-img-caption">${escHtml(img.name)}</div>` : '';
+          return `<div class="chat-img-tile">${inner}${caption}</div>`;
+        }).join('')}
+      </div>
+    `;
   }
 
   function renderImagesGridHtml(images) {
@@ -2905,13 +3303,16 @@
 
     for (const m of msgs) {
       if (m.role === 'user') {
-        // 问题 1：去掉“我”标题行，只保留纯净的用户消息内容和图片
+        // 问题 1：去掉“我”标题行，只保留纯净的用户消息内容、图片与文件芯片
         const imgsHtml = renderImagesGridHtml(m.images);
+        const filesHtml = renderFileChipsHtml(m.files);
+        const hasText = Boolean(String(m.text || '').trim());
         parts.push(`
           <div class="chat-user-row">
             <div class="chat-user-card">
-              <div class="chat-user-text">${escHtml(m.text || '')}</div>
+              ${hasText ? `<div class="chat-user-text">${escHtml(m.text || '')}</div>` : ''}
               ${imgsHtml}
+              ${filesHtml}
             </div>
           </div>
         `);
@@ -2990,13 +3391,19 @@
       const isErr = p.status === 'error';
       const isOk = p.status === 'sent';
       const stCls = isErr ? 'err' : (isOk ? 'ok' : '');
-      const stTxt = p.status === 'sending' ? '正在投递到您的电脑…' : (p.feedback || (isOk ? '已投递' : '发送失败'));
+      const stTxt = p.status === 'sending' ? (p.feedback || '正在投递到您的电脑…') : (p.feedback || (isOk ? '已投递' : '发送失败'));
+      const pText = String(p.text || '').trim();
+      const pImgsHtml = renderLocalThumbGridHtml(p.localImages);
+      const pFilesHtml = renderFileChipsHtml(p.localFiles);
       parts.push(`
         <div class="chat-user-row">
           <div class="chat-user-card ${isErr ? 'failed' : ''}">
-            <div class="chat-user-text">${escHtml(p.text)}</div>
+            ${pText ? `<div class="chat-user-text">${escHtml(pText)}</div>` : ''}
+            ${pImgsHtml}
+            ${pFilesHtml}
           </div>
           <div class="chat-send-status ${stCls}">
+            ${p.steer ? '<span class="steer-pill">中途插话</span>' : ''}
             <span>${escHtml(stTxt)}</span>
             ${isErr ? `<button class="reply-retry-btn" onclick="retrySentReply('${escHtml(p.requestId)}')">重试</button>` : ''}
           </div>
@@ -3016,20 +3423,120 @@
     return (appState.activeSessions || []).some((s) => s.source === activeChat.source && s.id === activeChat.sessionId);
   }
 
+  function clearControlFeedback() {
+    if (controlFeedback && controlFeedback.timer) {
+      clearTimeout(controlFeedback.timer);
+    }
+    controlFeedback = null;
+  }
+
+  function setControlFeedback(kind, text, ttlMs) {
+    clearControlFeedback();
+    const timer = setTimeout(() => {
+      controlFeedback = null;
+      if (activeChat && document.getElementById('detailModal').classList.contains('open')) {
+        updateDetailReplyFooter(false);
+      }
+    }, ttlMs || 6000);
+    controlFeedback = { kind, text, timer };
+  }
+
+  function promptStopActiveSession() {
+    if (!activeChat || controlStopping) return;
+    closeAttachMenu();
+    stopConfirmOpen = true;
+    updateDetailReplyFooter(false);
+  }
+
+  function cancelStopPrompt() {
+    stopConfirmOpen = false;
+    updateDetailReplyFooter(false);
+  }
+
+  function executeStopActiveSession() {
+    if (!activeChat || controlStopping) return;
+    stopConfirmOpen = false;
+    controlStopping = true;
+    clearControlFeedback();
+    updateDetailReplyFooter(false);
+
+    const reqId = `ctl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    if (hasNative && typeof window.AndroidBridge.controlSession === 'function') {
+      window.AndroidBridge.controlSession(
+        reqId,
+        activeChat.source,
+        activeChat.sessionId,
+        activeChat.title || '',
+        'stop'
+      );
+    } else {
+      setTimeout(() => window.__onSessionControlResult({ requestId: reqId, ok: false, error: '当前处于非 App 环境' }), 300);
+    }
+  }
+
+  window.__onSessionControlResult = function (res) {
+    controlStopping = false;
+    stopConfirmOpen = false;
+    if (!res || typeof res !== 'object') return;
+    if (res.ok) {
+      setControlFeedback('ok', res.message || '已发送停止控制指令', 7000);
+      if (res.status === 'cancelled' && activeChat && res.sessionId === activeChat.sessionId) {
+        activeChat.status = 'cancelled';
+        activeChat.statusLabel = '已中止';
+      }
+    } else {
+      setControlFeedback('err', res.error || '停止控制失败', 7000);
+    }
+    if (activeChat && document.getElementById('detailModal').classList.contains('open')) {
+      updateDetailReplyFooter(false);
+      if (res.ok) setTimeout(() => refreshCurrentChat(false), 800);
+    }
+  };
+
   function updateDetailReplyFooter(forceRebuild) {
     if (!activeChat) return;
     const stripEl = document.getElementById('detailLiveStrip');
     const ctrlEl = document.getElementById('detailReplyControl');
     const pcOnline = isPcEffectivelyOnline();
+    const runningNow = isActiveChatRunning();
+    const rr = appState.serverInfo?.remoteReply || null;
+    const canControl = pcOnline && !isTestSessionId(activeChat.sessionId) &&
+      (!rr || rr.enabled !== false) &&
+      !(appState.activeRoute === 'cloud' && rr && rr.channelReady === false);
+
+    if (!runningNow && stopConfirmOpen) stopConfirmOpen = false;
 
     let stripHtml = '';
-    if (hasFreshReplyNotice) {
+    if (controlFeedback) {
+      const fbCls = controlFeedback.kind === 'err' ? 'err' : (controlFeedback.kind === 'ok' ? 'fresh' : 'warn');
+      stripHtml = `<div class="reply-live-bar ${fbCls}"><span class="live-strip-label">${escHtml(controlFeedback.text)}</span></div>`;
+    } else if (hasFreshReplyNotice) {
       stripHtml = `<div class="reply-live-bar fresh" onclick="refreshCurrentChat(false)"><span>收到该会话的最新回复消息</span><span>点击刷新查看 ›</span></div>`;
-    } else if (isActiveChatRunning()) {
-      stripHtml = `<div class="reply-live-bar"><span style="display:inline-flex;align-items:center;gap:6px"><span class="dot pulse"></span>您的电脑正在处理此会话…</span></div>`;
+    } else if (runningNow) {
+      if (stopConfirmOpen) {
+        const stopHint = activeChat.source === 'antigravity' ? '发送停机指令停止当前任务？' : '确认停止当前会话执行？';
+        stripHtml = `
+          <div class="reply-live-bar warn">
+            <span class="live-strip-label">${escHtml(stopHint)}</span>
+            <span class="live-confirm-actions">
+              <button class="live-confirm-cancel" type="button" onclick="cancelStopPrompt()">取消</button>
+              <button class="live-confirm-ok" type="button" onclick="executeStopActiveSession()">确认停止</button>
+            </span>
+          </div>
+        `;
+      } else {
+        const stopBtnHtml = canControl
+          ? `<button class="live-stop-btn" id="chatStopBtn" type="button" ${controlStopping ? 'disabled' : ''} onclick="promptStopActiveSession()">${ICO.stopSq}<span>${controlStopping ? '停止中…' : '停止执行'}</span></button>`
+          : '';
+        stripHtml = `
+          <div class="reply-live-bar">
+            <span class="live-strip-label"><span class="dot pulse"></span>${controlStopping ? '正在向电脑发送停止指令…' : '您的电脑正在处理此会话…'}</span>
+            ${stopBtnHtml}
+          </div>
+        `;
+      }
     }
 
-    const rr = appState.serverInfo?.remoteReply || null;
     if (!stripHtml && rr && rr.enabled === true && !isTestSessionId(activeChat.sessionId) && pcOnline) {
       if (activeChat.source === 'antigravity' && rr.antigravityReady === false) {
         stripHtml = `<div class="reply-live-bar warn">提示：电脑端反重力桥接插件未运行，发送可能失败</div>`;
@@ -3062,26 +3569,157 @@
 
     const sig = `${stateKey}:${activeChat.source}:${activeChat.sessionId}`;
     if (!forceRebuild && sig === replyControlSignature) {
-      const sendBtn = document.getElementById('replySendBtn');
-      const inputEl = document.getElementById('replyInput');
-      if (sendBtn && inputEl) {
-        sendBtn.disabled = replySending || !inputEl.value.trim();
-        sendBtn.innerHTML = replySending ? '<span>发送中</span>' : `${ICO.send}<span>发送</span>`;
-      }
+      syncReplyComposerState();
+      renderDraftAttachmentTray();
       return;
     }
     replyControlSignature = sig;
 
     if (stateKey !== 'ready') {
+      closeAttachMenu();
+      const trayEl = document.getElementById('detailAttachTray');
+      if (trayEl) trayEl.innerHTML = '';
       ctrlEl.innerHTML = `<div class="reply-disabled-bar ${disabledWarn ? 'warn' : ''}">${escHtml(disabledMsg)}</div>`;
       return;
     }
 
     const sourceHint = activeChat.source === 'codex' ? 'Codex' : '反重力';
+    const initPlaceholder = runningNow
+      ? '任务执行中，可随时中途插话或补充指令…'
+      : `给该${sourceHint}会话发送消息…`;
     ctrlEl.innerHTML = `
       <div class="reply-composer">
-        <textarea class="reply-input" id="replyInput" rows="1" placeholder="给该${sourceHint}会话发送消息…" oninput="onReplyInputChange(this)"></textarea>
-        <button class="reply-send-btn" id="replySendBtn" disabled onclick="submitSessionReply()">${ICO.send}<span>发送</span></button>
+        <button class="reply-attach-btn" id="replyAttachBtn" type="button" title="添加图片或文件" onclick="toggleAttachMenu(event)">${ICO.attach}</button>
+        <textarea class="reply-input" id="replyInput" rows="1" placeholder="${escHtml(initPlaceholder)}" oninput="onReplyInputChange(this)"></textarea>
+        <button class="reply-send-btn" id="replySendBtn" disabled onclick="submitSessionReply()">${runningNow ? ICO.steer : ICO.send}<span>${runningNow ? '插话' : '发送'}</span></button>
+      </div>
+    `;
+    renderDraftAttachmentTray();
+    syncReplyComposerState();
+  }
+
+  function syncReplyComposerState() {
+    const sendBtn = document.getElementById('replySendBtn');
+    const attachBtn = document.getElementById('replyAttachBtn');
+    const inputEl = document.getElementById('replyInput');
+    const runningNow = isActiveChatRunning();
+    const hasContent = (inputEl && inputEl.value.trim().length > 0) || draftAttachments.length > 0;
+    if (inputEl && activeChat) {
+      const sourceHint = activeChat.source === 'codex' ? 'Codex' : '反重力';
+      const targetPh = runningNow
+        ? '任务执行中，可随时中途插话或补充指令…'
+        : `给该${sourceHint}会话发送消息…`;
+      if (inputEl.placeholder !== targetPh) inputEl.placeholder = targetPh;
+    }
+    if (sendBtn) {
+      sendBtn.disabled = replySending || !hasContent;
+      sendBtn.innerHTML = replySending
+        ? `<span>${runningNow ? '插话中' : '发送中'}</span>`
+        : (runningNow ? `${ICO.steer}<span>插话</span>` : `${ICO.send}<span>发送</span>`);
+    }
+    if (attachBtn) {
+      attachBtn.disabled = replySending;
+      attachBtn.classList.toggle('open', attachMenuOpen);
+    }
+  }
+
+  function toggleAttachMenu(ev) {
+    if (ev) ev.stopPropagation();
+    if (replySending) return;
+    attachMenuOpen = !attachMenuOpen;
+    const menu = document.getElementById('attachMenu');
+    if (menu) menu.classList.toggle('open', attachMenuOpen);
+    syncReplyComposerState();
+  }
+
+  function closeAttachMenu() {
+    if (!attachMenuOpen) return;
+    attachMenuOpen = false;
+    const menu = document.getElementById('attachMenu');
+    if (menu) menu.classList.remove('open');
+    syncReplyComposerState();
+  }
+
+  function pickReplyAttachment(kind) {
+    closeAttachMenu();
+    if (replySending) return;
+    if (draftAttachments.length >= 20) {
+      alert('单条消息最多附带 20 个附件。');
+      return;
+    }
+    if (hasNative && typeof window.AndroidBridge.pickAttachment === 'function') {
+      window.AndroidBridge.pickAttachment(kind === 'image' ? 'image' : 'file');
+    }
+  }
+
+  window.__onAttachmentsPicked = function (res) {
+    if (!res || !res.ok || !Array.isArray(res.items)) return;
+    for (const item of res.items) {
+      if (draftAttachments.length >= 20) break;
+      if (!item || !item.localId) continue;
+      if (draftAttachments.some((x) => x.localId === item.localId)) continue;
+      draftAttachments.push({
+        localId: item.localId,
+        name: item.name || '附件',
+        mime: item.mime || 'application/octet-stream',
+        size: Number(item.size || 0),
+        isImage: Boolean(item.isImage),
+        thumbDataUrl: item.thumbDataUrl || ''
+      });
+    }
+    renderDraftAttachmentTray();
+    syncReplyComposerState();
+  };
+
+  function removeDraftAttachment(localId) {
+    if (replySending) return;
+    draftAttachments = draftAttachments.filter((x) => x.localId !== localId);
+    if (hasNative && typeof window.AndroidBridge.removePickedAttachment === 'function') {
+      window.AndroidBridge.removePickedAttachment(localId);
+    }
+    renderDraftAttachmentTray();
+    syncReplyComposerState();
+  }
+
+  function clearDraftAttachments() {
+    draftAttachments = [];
+    if (hasNative && typeof window.AndroidBridge.clearPickedAttachments === 'function') {
+      window.AndroidBridge.clearPickedAttachments();
+    }
+    renderDraftAttachmentTray();
+    syncReplyComposerState();
+  }
+
+  function renderDraftAttachmentTray() {
+    const trayEl = document.getElementById('detailAttachTray');
+    if (!trayEl) return;
+    if (!draftAttachments.length) {
+      trayEl.innerHTML = '';
+      return;
+    }
+    trayEl.innerHTML = `
+      <div class="attach-tray">
+        ${draftAttachments.map((a) => {
+          if (a.isImage && a.thumbDataUrl) {
+            return `
+              <div class="attach-draft-img" title="${escHtml(a.name)}">
+                <img src="${a.thumbDataUrl}" alt="${escHtml(a.name)}" />
+                <button class="attach-rm-btn" type="button" onclick="removeDraftAttachment('${escHtml(a.localId)}')" aria-label="移除">×</button>
+              </div>
+            `;
+          }
+          const sz = formatByteSize(a.size);
+          return `
+            <div class="attach-draft-file" title="${escHtml(a.name)}">
+              <div class="attach-draft-file-ico">${ICO.fileDoc}</div>
+              <div class="attach-draft-file-meta">
+                <div class="attach-draft-file-name">${escHtml(a.name)}</div>
+                <div class="attach-draft-file-size">${escHtml(sz || '待上传')}</div>
+              </div>
+              <button class="attach-rm-btn" type="button" onclick="removeDraftAttachment('${escHtml(a.localId)}')" aria-label="移除">×</button>
+            </div>
+          `;
+        }).join('')}
       </div>
     `;
   }
@@ -3089,25 +3727,37 @@
   function onReplyInputChange(el) {
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 108) + 'px';
-    const btn = document.getElementById('replySendBtn');
-    if (btn) btn.disabled = replySending || !el.value.trim();
+    syncReplyComposerState();
   }
 
-  function submitSessionReply(overrideText) {
+  function submitSessionReply(overrideText, overrideAttachments, overrideSteer) {
     if (!activeChat || replySending) return;
+    closeAttachMenu();
     const inputEl = document.getElementById('replyInput');
     const text = (typeof overrideText === 'string' ? overrideText : (inputEl ? inputEl.value : '')).trim();
-    if (!text) return;
+    const atts = Array.isArray(overrideAttachments) ? overrideAttachments : draftAttachments.slice();
+    if (!text && atts.length === 0) return;
 
+    const isSteer = typeof overrideSteer === 'boolean' ? overrideSteer : isActiveChatRunning();
     const reqId = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const sk = chatSessionKey(activeChat.source, activeChat.sessionId);
+
+    const localImages = atts.filter((a) => a.isImage).map((a) => ({ name: a.name, thumbDataUrl: a.thumbDataUrl }));
+    const localFiles = atts.filter((a) => !a.isImage).map((a) => ({ name: a.name, size: a.size, sizeText: formatByteSize(a.size) }));
+    const attIds = atts.map((a) => a.localId);
 
     if (!pendingSentReplies[sk]) pendingSentReplies[sk] = [];
     pendingSentReplies[sk].push({
       requestId: reqId,
       text,
+      steer: isSteer,
+      attachments: atts,
+      localImages,
+      localFiles,
       status: 'sending',
-      feedback: '正在投递到您的电脑…'
+      feedback: atts.length > 0
+        ? `正在上传 ${atts.length} 个附件…`
+        : (isSteer ? '正在中途插话到您的电脑…' : '正在投递到您的电脑…')
     });
 
     replySending = true;
@@ -3115,20 +3765,60 @@
       inputEl.value = '';
       inputEl.style.height = 'auto';
     }
-    const sendBtn = document.getElementById('replySendBtn');
-    if (sendBtn) {
-      sendBtn.disabled = true;
-      sendBtn.innerHTML = '<span>发送中</span>';
+    if (!Array.isArray(overrideAttachments)) {
+      draftAttachments = [];
+      renderDraftAttachmentTray();
     }
-
+    syncReplyComposerState();
     renderChatBody(true);
 
-    if (hasNative && typeof window.AndroidBridge.sendSessionReply === 'function') {
+    if (hasNative && typeof window.AndroidBridge.sendSessionReplyFull === 'function') {
+      window.AndroidBridge.sendSessionReplyFull(
+        reqId,
+        activeChat.source,
+        activeChat.sessionId,
+        activeChat.title || '',
+        text,
+        JSON.stringify(attIds),
+        isSteer
+      );
+    } else if (hasNative && typeof window.AndroidBridge.sendSessionReplyWithAttachments === 'function') {
+      window.AndroidBridge.sendSessionReplyWithAttachments(
+        reqId,
+        activeChat.source,
+        activeChat.sessionId,
+        activeChat.title || '',
+        text,
+        JSON.stringify(attIds)
+      );
+    } else if (hasNative && typeof window.AndroidBridge.sendSessionReply === 'function') {
       window.AndroidBridge.sendSessionReply(reqId, activeChat.source, activeChat.sessionId, activeChat.title || '', text);
     } else {
       setTimeout(() => window.__onReplyResult({ requestId: reqId, ok: false, error: '当前处于非 App 环境' }), 300);
     }
   }
+
+  window.__onReplyProgress = function (ev) {
+    if (!ev || !ev.requestId) return;
+    let changed = false;
+    for (const sk of Object.keys(pendingSentReplies)) {
+      const item = (pendingSentReplies[sk] || []).find((x) => x.requestId === ev.requestId);
+      if (item && item.status === 'sending') {
+        if (ev.stage === 'uploading') {
+          const pct = Number(ev.percent);
+          const pctTxt = Number.isFinite(pct) && pct >= 0 ? ` (${pct}%)` : '';
+          item.feedback = `正在上传附件 ${ev.index || 1}/${ev.total || 1}${pctTxt}…`;
+        } else if (ev.message) {
+          item.feedback = ev.message;
+        }
+        changed = true;
+        break;
+      }
+    }
+    if (changed && activeChat && document.getElementById('detailModal').classList.contains('open')) {
+      renderChatBody(false);
+    }
+  };
 
   function retrySentReply(requestId) {
     if (!activeChat || replySending) return;
@@ -3137,7 +3827,7 @@
     const target = list.find((x) => x.requestId === requestId);
     if (!target) return;
     pendingSentReplies[sk] = list.filter((x) => x.requestId !== requestId);
-    submitSessionReply(target.text);
+    submitSessionReply(target.text, target.attachments || [], target.steer);
   }
 
   window.__onReplyResult = function (res) {
@@ -3164,6 +3854,11 @@
   };
 
   function closeDetailModal() {
+    closeAttachMenu();
+    clearDraftAttachments();
+    stopConfirmOpen = false;
+    controlStopping = false;
+    clearControlFeedback();
     document.getElementById('detailModal').classList.remove('open');
     activeChat = null;
     activeChatFetchId = '';
@@ -3353,6 +4048,14 @@
   window.__handleAndroidBack = function () {
     if (document.getElementById('imageLightbox').classList.contains('open')) {
       closeLightbox();
+      return true;
+    }
+    if (attachMenuOpen) {
+      closeAttachMenu();
+      return true;
+    }
+    if (stopConfirmOpen) {
+      cancelStopPrompt();
       return true;
     }
     if (document.getElementById('detailModal').classList.contains('open')) {

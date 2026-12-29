@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -21,17 +23,72 @@ public sealed class SessionReplyService : IDisposable
         @"^[A-Za-z0-9][A-Za-z0-9_.:/-]{3,160}$",
         RegexOptions.Compiled);
 
+    private static readonly Regex SafeUploadIdRegex = new(
+        @"^[A-Za-z0-9_-]{8,96}$",
+        RegexOptions.Compiled);
+
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    private static readonly HashSet<string> RasterImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"
+    };
+
     private const int MaxReplyMessageChars = 16000;
+    private const int MaxAttachmentsPerReply = 20;
+
+    public sealed record SavedAttachmentRecord(
+        string Id,
+        string LocalPath,
+        string OriginalName,
+        string Mime,
+        long Size,
+        bool IsImage,
+        DateTime CreatedUtc);
 
     private readonly Func<string> _getCodexHome;
+    private readonly Func<string> _getUploadsDir;
+    private readonly Action<string>? _onCodexProcessKilled;
     private readonly Action<string> _log;
     private readonly HttpClient _loopbackHttp;
+    private readonly ConcurrentDictionary<string, SavedAttachmentRecord> _uploadedAttachments = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ManagedCodexRun> _managedCodexRuns = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<QueuedCodexFollowUp>> _codexPendingQueues = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _lastUploadsCleanupUtc = DateTime.MinValue;
     private string? _cachedCodexExe;
     private DateTime _lastCodexProbeUtc = DateTime.MinValue;
     private bool _cachedAgBridgeReady;
     private DateTime _lastAgProbeUtc = DateTime.MinValue;
 
-    public SessionReplyService(Action<string> log, Func<string>? getCodexHome = null)
+    private sealed class ManagedCodexRun
+    {
+        public required Process Process { get; init; }
+        public required string ThreadId { get; init; }
+        public string? WorkingDirectory { get; init; }
+        public volatile bool StoppedByUser;
+    }
+
+    private sealed record QueuedCodexFollowUp(
+        string Message,
+        string? WorkingDirectory,
+        List<string> ImagePaths);
+
+    private const string AntigravityStopInstruction =
+        "【手机远程停止指令】请立即停止当前正在执行的所有任务、命令与子任务，不要再执行任何后续修改或工具调用，直接简要汇报截至目前的进展即可。";
+
+    private const string CodexStopInstruction =
+        "【手机远程停止指令】请立即停止当前正在执行的任务与后续所有工具调用，不要再修改文件，直接简要汇报截至目前的进展即可。";
+
+    public SessionReplyService(
+        Action<string> log,
+        Func<string>? getCodexHome = null,
+        Func<string>? getUploadsDir = null,
+        Action<string>? onCodexProcessKilled = null)
     {
         _log = log;
         _getCodexHome = getCodexHome ?? (() =>
@@ -40,8 +97,171 @@ public sealed class SessionReplyService : IDisposable
             if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
         });
+        _getUploadsDir = getUploadsDir ?? GetDefaultUploadsDir;
+        _onCodexProcessKilled = onCodexProcessKilled;
         var handler = new HttpClientHandler { UseProxy = false };
         _loopbackHttp = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(18) };
+    }
+
+    public static string GetDefaultUploadsDir()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(local, "AISessionMonitor", "uploads");
+    }
+
+    public static bool IsImageAttachment(string? fileName, string? mime)
+    {
+        var m = (mime ?? "").Trim().ToLowerInvariant();
+        if (m.StartsWith("image/", StringComparison.Ordinal) &&
+            !m.Contains("svg", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        var ext = Path.GetExtension((fileName ?? "").Trim());
+        return !string.IsNullOrEmpty(ext) && RasterImageExtensions.Contains(ext);
+    }
+
+    public static string SanitizeFileName(string? rawName)
+    {
+        var name = (rawName ?? "").Trim();
+        if (string.IsNullOrEmpty(name)) return "attachment.bin";
+
+        // 防止路径穿越：只取文件名主体
+        name = name.Replace('\\', '/');
+        int lastSlash = name.LastIndexOf('/');
+        if (lastSlash >= 0) name = name[(lastSlash + 1)..];
+
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            if (char.IsControl(c) || Array.IndexOf(invalidChars, c) >= 0)
+            {
+                sb.Append('_');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        string cleaned = sb.ToString().Trim().TrimStart('.');
+        if (string.IsNullOrWhiteSpace(cleaned)) cleaned = "attachment.bin";
+
+        string stem = Path.GetFileNameWithoutExtension(cleaned);
+        string ext = Path.GetExtension(cleaned);
+        if (string.IsNullOrWhiteSpace(stem)) stem = "attachment";
+        if (WindowsReservedNames.Contains(stem)) stem = "_" + stem;
+
+        if (ext.Length > 20) ext = ext[..20];
+        if (stem.Length + ext.Length > 96)
+        {
+            stem = stem[..Math.Max(8, 96 - ext.Length)];
+        }
+        return stem + ext;
+    }
+
+    public async Task<(bool Ok, ReplyAttachmentItem? Attachment, string Error)> SaveUploadedAttachmentAsync(
+        string rawFileName,
+        string rawMime,
+        Func<Stream, CancellationToken, Task<long>> writeBodyToStreamAsync,
+        CancellationToken ct = default)
+    {
+        var safeName = SanitizeFileName(rawFileName);
+        var mime = string.IsNullOrWhiteSpace(rawMime) ? "application/octet-stream" : rawMime.Split(';')[0].Trim();
+        var isImage = IsImageAttachment(safeName, mime);
+
+        var rootDir = _getUploadsDir();
+        var dayDir = Path.Combine(rootDir, DateTime.Now.ToString("yyyyMMdd"));
+        Directory.CreateDirectory(dayDir);
+
+        var rand4 = Convert.ToHexString(RandomNumberGenerator.GetBytes(2)).ToLowerInvariant();
+        var finalName = $"{DateTime.Now:HHmmss}_{rand4}_{safeName}";
+        var finalPath = Path.Combine(dayDir, finalName);
+        var partPath = finalPath + ".part";
+
+        long totalBytes = 0;
+        try
+        {
+            await using (var fs = new FileStream(
+                partPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 65536,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                totalBytes = await writeBodyToStreamAsync(fs, ct);
+                await fs.FlushAsync(ct);
+            }
+
+            if (totalBytes <= 0)
+            {
+                try { File.Delete(partPath); } catch { }
+                return (false, null, "上传文件为空（0 字节）");
+            }
+
+            File.Move(partPath, finalPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+            _log($"接收附件「{safeName}」失败：{ex.Message}");
+            return (false, null, $"写入附件失败：{ex.Message}");
+        }
+
+        var attId = "att_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        var rec = new SavedAttachmentRecord(attId, finalPath, safeName, mime, totalBytes, isImage, DateTime.UtcNow);
+        _uploadedAttachments[attId] = rec;
+
+        CleanupStaleUploadsIfNeeded(rootDir);
+        _log($"已接收手机附件：{safeName}（{MonitorHelpers.FormatByteSize(totalBytes)}，{(isImage ? "图片" : "文件")}）");
+
+        return (true, new ReplyAttachmentItem
+        {
+            Id = attId,
+            Name = safeName,
+            Mime = mime,
+            Size = totalBytes,
+            IsImage = isImage
+        }, "");
+    }
+
+    private void CleanupStaleUploadsIfNeeded(string rootDir)
+    {
+        if ((DateTime.UtcNow - _lastUploadsCleanupUtc).TotalHours < 6) return;
+        _lastUploadsCleanupUtc = DateTime.UtcNow;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var cutoff = DateTime.UtcNow.AddDays(-14);
+                if (Directory.Exists(rootDir))
+                {
+                    foreach (var dir in Directory.EnumerateDirectories(rootDir))
+                    {
+                        try
+                        {
+                            var di = new DirectoryInfo(dir);
+                            if (di.LastWriteTimeUtc < cutoff)
+                            {
+                                di.Delete(recursive: true);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                foreach (var kv in _uploadedAttachments)
+                {
+                    if (kv.Value.CreatedUtc < cutoff || !File.Exists(kv.Value.LocalPath))
+                    {
+                        _uploadedAttachments.TryRemove(kv.Key, out _);
+                    }
+                }
+            }
+            catch { }
+        });
     }
 
     public static string GetBridgeStateFilePath()
@@ -237,12 +457,17 @@ public sealed class SessionReplyService : IDisposable
         return null;
     }
 
-    public async Task<ReplyExecutionResult> ExecuteReplyAsync(ReplyCommandRequest req, bool allowRemoteReply)
+    public async Task<ReplyExecutionResult> ExecuteReplyAsync(
+        ReplyCommandRequest req,
+        bool allowRemoteReply,
+        Func<string, Stream, CancellationToken, Task<(bool Ok, long BytesCopied, string Error)>>? downloadCloudUploadAsync = null,
+        CancellationToken ct = default)
     {
         var source = (req.Source ?? "").Trim().ToLowerInvariant();
         var sessionId = (req.SessionId ?? "").Trim();
         var message = (req.Message ?? "").Trim();
         var sessionName = (req.SessionName ?? "").Trim();
+        var reqAttachments = req.Attachments?.Where(a => a != null).ToList() ?? new List<ReplyAttachmentItem>();
 
         if (!allowRemoteReply)
         {
@@ -265,7 +490,7 @@ public sealed class SessionReplyService : IDisposable
         {
             return Fail(400, source, sessionId, "会话 ID 格式无效");
         }
-        if (string.IsNullOrEmpty(message))
+        if (string.IsNullOrEmpty(message) && reqAttachments.Count == 0)
         {
             return Fail(400, source, sessionId, "回复内容不能为空");
         }
@@ -273,21 +498,224 @@ public sealed class SessionReplyService : IDisposable
         {
             return Fail(400, source, sessionId, $"回复内容过长（最多 {MaxReplyMessageChars} 字）");
         }
+        if (reqAttachments.Count > MaxAttachmentsPerReply)
+        {
+            return Fail(400, source, sessionId, $"单条回复最多附带 {MaxAttachmentsPerReply} 个附件");
+        }
+
+        var resolvedAttachments = new List<SavedAttachmentRecord>(reqAttachments.Count);
+        foreach (var att in reqAttachments)
+        {
+            if (!string.IsNullOrWhiteSpace(att.Id))
+            {
+                var idKey = att.Id.Trim();
+                if (!_uploadedAttachments.TryGetValue(idKey, out var localRec) || !File.Exists(localRec.LocalPath))
+                {
+                    return Fail(400, source, sessionId, $"本地附件「{att.Name}」不存在或已失效，请重新选择上传");
+                }
+                resolvedAttachments.Add(localRec);
+            }
+            else if (!string.IsNullOrWhiteSpace(att.UploadId))
+            {
+                var upId = att.UploadId.Trim();
+                if (!SafeUploadIdRegex.IsMatch(upId))
+                {
+                    return Fail(400, source, sessionId, "云端附件标识无效");
+                }
+                if (downloadCloudUploadAsync == null)
+                {
+                    return Fail(503, source, sessionId, "当前未开启云中继附件下载通道");
+                }
+                var dlRes = await SaveUploadedAttachmentAsync(
+                    att.Name,
+                    att.Mime,
+                    async (destStream, c) =>
+                    {
+                        var (ok, bytes, err) = await downloadCloudUploadAsync(upId, destStream, c);
+                        if (!ok) throw new InvalidOperationException(string.IsNullOrEmpty(err) ? "云中继附件下载失败" : err);
+                        return bytes;
+                    },
+                    ct);
+                if (!dlRes.Ok || dlRes.Attachment == null || !_uploadedAttachments.TryGetValue(dlRes.Attachment.Id, out var downloadedRec))
+                {
+                    return Fail(502, source, sessionId, $"拉取云端附件「{att.Name}」失败：{dlRes.Error}");
+                }
+                resolvedAttachments.Add(downloadedRec);
+            }
+            else
+            {
+                return Fail(400, source, sessionId, "附件缺少有效凭证");
+            }
+        }
 
         string shortTitle = string.IsNullOrEmpty(sessionName)
             ? sessionId[..Math.Min(8, sessionId.Length)]
             : MonitorHelpers.FirstLine(sessionName, 24);
-        string previewMsg = MonitorHelpers.FirstLine(message, 40);
-        _log($"收到手机远程回复 → [{(source == "codex" ? "Codex" : "反重力")}] {shortTitle}：{previewMsg}");
+        string attSuffix = resolvedAttachments.Count > 0 ? $" [附带 {resolvedAttachments.Count} 个附件]" : "";
+        string previewMsg = string.IsNullOrEmpty(message)
+            ? $"（发送了 {resolvedAttachments.Count} 个附件）"
+            : MonitorHelpers.FirstLine(message, 40) + attSuffix;
+        _log($"收到手机{(req.Steer ? "中途插话" : "远程回复")} → [{(source == "codex" ? "Codex" : "反重力")}] {shortTitle}：{previewMsg}");
 
         if (source == "antigravity")
         {
-            return await ReplyToAntigravityAsync(sessionId, message);
+            return await ReplyToAntigravityAsync(sessionId, message, resolvedAttachments, req.Steer);
         }
-        return await ReplyToCodexAsync(sessionId, message);
+        return await ReplyToCodexAsync(sessionId, message, resolvedAttachments, req.Steer);
     }
 
-    private async Task<ReplyExecutionResult> ReplyToAntigravityAsync(string conversationId, string message)
+    /// <summary>
+    /// 控制正在运行会话的执行状态（目前支持 action = "stop"：Codex 手机发起任务强杀进程树，桌面端/反重力发送高优停机指令）
+    /// </summary>
+    public async Task<SessionControlResult> ExecuteControlAsync(SessionControlRequest req, bool allowRemoteReply)
+    {
+        var source = (req.Source ?? "").Trim().ToLowerInvariant();
+        var sessionId = (req.SessionId ?? "").Trim();
+        var sessionName = (req.SessionName ?? "").Trim();
+        var action = (req.Action ?? "").Trim().ToLowerInvariant();
+
+        if (!allowRemoteReply)
+        {
+            return ControlFail(403, source, sessionId, action, "电脑端未开启「允许手机远程回复」开关，请先在电脑端勾选开启");
+        }
+        if (source is not ("antigravity" or "codex"))
+        {
+            return ControlFail(400, source, sessionId, action, "不支持的会话来源（仅支持反重力与 Codex）");
+        }
+        if (string.IsNullOrEmpty(sessionId) || !SafeSessionIdRegex.IsMatch(sessionId) || sessionId.Contains(".."))
+        {
+            return ControlFail(400, source, sessionId, action, "无效的会话 ID");
+        }
+        if (sessionId.StartsWith("test-", StringComparison.OrdinalIgnoreCase) ||
+            sessionId.StartsWith("cloud-test-", StringComparison.OrdinalIgnoreCase))
+        {
+            return ControlFail(400, source, sessionId, action, "测试通知不是真实会话，无法执行控制操作");
+        }
+        if (action != "stop")
+        {
+            return ControlFail(400, source, sessionId, action, $"不支持的控制动作：{action}");
+        }
+
+        string shortTitle = string.IsNullOrEmpty(sessionName)
+            ? sessionId[..Math.Min(8, sessionId.Length)]
+            : MonitorHelpers.FirstLine(sessionName, 24);
+        _log($"收到手机远程控制 [停止执行] → [{(source == "codex" ? "Codex" : "反重力")}] {shortTitle}");
+
+        if (source == "codex")
+        {
+            _codexPendingQueues.TryRemove(sessionId, out _);
+
+            if (_managedCodexRuns.TryRemove(sessionId, out var activeRun))
+            {
+                activeRun.StoppedByUser = true;
+                bool killed = false;
+                try
+                {
+                    if (!activeRun.Process.HasExited)
+                    {
+                        activeRun.Process.Kill(entireProcessTree: true);
+                        killed = true;
+                    }
+                }
+                catch { }
+                _onCodexProcessKilled?.Invoke(sessionId);
+                _log($"已强制终止 Codex 后台执行进程（会话 {sessionId[..Math.Min(8, sessionId.Length)]}…，killed={killed}）");
+                return new SessionControlResult
+                {
+                    Ok = true,
+                    StatusCode = 200,
+                    Source = "codex",
+                    SessionId = sessionId,
+                    Action = "stop",
+                    Mode = "codex_process_killed",
+                    Status = "cancelled",
+                    Message = "已强制停止 Codex 后台执行进程"
+                };
+            }
+
+            // 非本程序拉起的 Codex 桌面端任务：通过官方 codex queue 发送高优停机指令
+            var codexExe = ResolveCodexExecutable();
+            if (string.IsNullOrEmpty(codexExe))
+            {
+                return ControlFail(503, "codex", sessionId, "stop", "本机未找到 codex.exe");
+            }
+            var sessionCwd = ResolveCodexSessionCwd(sessionId);
+            var queueArgs = new List<string> { "queue", "--thread", sessionId, "--message", CodexStopInstruction, "--resume" };
+            if (!string.IsNullOrWhiteSpace(sessionCwd) && Directory.Exists(sessionCwd))
+            {
+                queueArgs.Add("-C");
+                queueArgs.Add(sessionCwd);
+            }
+            var queueRes = await RunProcessWithArgsAsync(codexExe, queueArgs, timeoutMs: 14000, workingDirectory: sessionCwd);
+            string combined = $"{queueRes.Stdout}\n{queueRes.Stderr}";
+            bool resumeWarn = Regex.IsMatch(combined, @"failed to resume|could not resume|not running|daemon", RegexOptions.IgnoreCase);
+            if (queueRes.ExitCode == 0 && !resumeWarn)
+            {
+                _log($"已向 Codex 桌面端会话发送高优停机指令（{sessionId[..Math.Min(8, sessionId.Length)]}…）");
+                return new SessionControlResult
+                {
+                    Ok = true,
+                    StatusCode = 200,
+                    Source = "codex",
+                    SessionId = sessionId,
+                    Action = "stop",
+                    Mode = "codex_queue_stop",
+                    Status = "cancelling",
+                    Message = "该任务运行在 Codex 桌面端内，已发送高优停机指令请其立即停止"
+                };
+            }
+
+            string errDetail = !string.IsNullOrWhiteSpace(queueRes.Stderr) ? queueRes.Stderr : queueRes.Stdout;
+            return ControlFail(
+                409,
+                "codex",
+                sessionId,
+                "stop",
+                string.IsNullOrWhiteSpace(errDetail)
+                    ? "当前未检测到可强停的 Codex 后台进程，且桌面端未响应停机指令"
+                    : $"发送 Codex 停机指令失败：{MonitorHelpers.FirstLine(errDetail, 140)}");
+        }
+
+        // 反重力：通过官方 agentapi send-message --as-user 注入高优先级停机指令
+        var agRes = await ReplyToAntigravityAsync(sessionId, AntigravityStopInstruction, new List<SavedAttachmentRecord>(), isSteer: true);
+        if (agRes.Ok)
+        {
+            return new SessionControlResult
+            {
+                Ok = true,
+                StatusCode = 200,
+                Source = "antigravity",
+                SessionId = sessionId,
+                Action = "stop",
+                Mode = "ag_stop_instruction",
+                Status = "cancelling",
+                Message = "已向反重力会话发送高优停机指令，模型将在当前步骤后停止"
+            };
+        }
+        return ControlFail(agRes.StatusCode, "antigravity", sessionId, "stop", agRes.Error);
+    }
+
+    private static string BuildAttachmentPromptBlock(List<SavedAttachmentRecord> attachments, bool forAntigravity)
+    {
+        if (attachments.Count == 0) return "";
+        var sb = new StringBuilder();
+        sb.AppendLine("[来自手机上传的附件]");
+        foreach (var a in attachments)
+        {
+            var kindTag = a.IsImage ? "图片" : "文件";
+            sb.AppendLine($"- [{kindTag}] {a.OriginalName} ({MonitorHelpers.FormatByteSize(a.Size)}): {a.LocalPath}");
+        }
+        sb.Append(forAntigravity
+            ? "（以上文件已保存到本机路径，请直接使用 read_file 等工具读取查看其内容）"
+            : "（以上文件已保存到本机路径，请直接读取对应文件进行分析处理）");
+        return sb.ToString();
+    }
+
+    private async Task<ReplyExecutionResult> ReplyToAntigravityAsync(
+        string conversationId,
+        string message,
+        List<SavedAttachmentRecord> attachments,
+        bool isSteer = false)
     {
         var statePath = GetBridgeStateFilePath();
         if (!File.Exists(statePath))
@@ -316,12 +744,21 @@ public sealed class SessionReplyService : IDisposable
             return Fail(503, "antigravity", conversationId, "反重力回复桥接状态无效，请确认反重力桌面端处于运行中");
         }
 
+        string effectiveMessage = message;
+        if (attachments.Count > 0)
+        {
+            var block = BuildAttachmentPromptBlock(attachments, forAntigravity: true);
+            effectiveMessage = string.IsNullOrWhiteSpace(message)
+                ? $"请查看我通过手机上传的附件并处理。\n\n{block}"
+                : $"{message}\n\n{block}";
+        }
+
         try
         {
             var payload = new
             {
                 conversationId,
-                message,
+                message = effectiveMessage,
                 asUser = true
             };
             using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/reply");
@@ -341,15 +778,23 @@ public sealed class SessionReplyService : IDisposable
             if (ok)
             {
                 _cachedAgBridgeReady = true;
-                _log($"反重力远程回复投递成功（会话 {conversationId[..Math.Min(8, conversationId.Length)]}…，mode={mode}）");
+                string effMode = isSteer ? "as_user_steer" : mode;
+                _log($"反重力{(isSteer ? "中途插话" : "远程回复")}投递成功（会话 {conversationId[..Math.Min(8, conversationId.Length)]}…，mode={effMode}，附件={attachments.Count}）");
+                string okMsg = isSteer
+                    ? (attachments.Count > 0
+                        ? $"已中途插话并附带 {attachments.Count} 个附件，模型将在当前步骤后立即响应"
+                        : "已中途插话到反重力会话，模型将在当前步骤后立即响应")
+                    : (attachments.Count > 0
+                        ? $"已将消息与 {attachments.Count} 个附件投递到反重力原会话"
+                        : "已投递到反重力原会话，模型即将开始处理");
                 return new ReplyExecutionResult
                 {
                     Ok = true,
                     StatusCode = 200,
                     Source = "antigravity",
                     SessionId = conversationId,
-                    Mode = mode,
-                    Message = "已投递到反重力原会话，模型即将开始处理"
+                    Mode = effMode,
+                    Message = okMsg
                 };
             }
 
@@ -366,7 +811,11 @@ public sealed class SessionReplyService : IDisposable
         }
     }
 
-    private async Task<ReplyExecutionResult> ReplyToCodexAsync(string threadId, string message)
+    private async Task<ReplyExecutionResult> ReplyToCodexAsync(
+        string threadId,
+        string message,
+        List<SavedAttachmentRecord> attachments,
+        bool isSteer = false)
     {
         var codexExe = ResolveCodexExecutable();
         if (string.IsNullOrEmpty(codexExe))
@@ -375,14 +824,80 @@ public sealed class SessionReplyService : IDisposable
         }
 
         var sessionCwd = ResolveCodexSessionCwd(threadId);
-        var queueArgs = new List<string> { "queue", "--thread", threadId, "--message", message, "--resume" };
+        var imageAttachments = attachments.Where(a => a.IsImage).ToList();
+        var fileAttachments = attachments.Where(a => !a.IsImage).ToList();
+
+        string effectiveMessage = message;
+        if (fileAttachments.Count > 0)
+        {
+            var block = BuildAttachmentPromptBlock(fileAttachments, forAntigravity: false);
+            effectiveMessage = string.IsNullOrWhiteSpace(effectiveMessage)
+                ? $"请查看以下来自手机上传的附件文件并处理。\n\n{block}"
+                : $"{effectiveMessage}\n\n{block}";
+        }
+        else if (string.IsNullOrWhiteSpace(effectiveMessage) && imageAttachments.Count > 0)
+        {
+            effectiveMessage = "请查看我上传的图片并回答或处理。";
+        }
+
+        // 若该会话当前正由本程序拉起的后台 codex exec 运行中，自动排入有序队列，防止双进程并发争抢同一 rollout 文件
+        if (_managedCodexRuns.TryGetValue(threadId, out var runningManaged))
+        {
+            bool stillAlive = false;
+            try { stillAlive = !runningManaged.Process.HasExited; } catch { }
+            if (stillAlive)
+            {
+                var q = _codexPendingQueues.GetOrAdd(threadId, _ => new ConcurrentQueue<QueuedCodexFollowUp>());
+                q.Enqueue(new QueuedCodexFollowUp(
+                    effectiveMessage,
+                    sessionCwd,
+                    imageAttachments.Select(a => a.LocalPath).ToList()));
+                _log($"Codex 会话 {threadId[..Math.Min(8, threadId.Length)]}… 正在后台执行，新指令已排入续跑队列（待执行 {q.Count} 条）");
+                return new ReplyExecutionResult
+                {
+                    Ok = true,
+                    StatusCode = 200,
+                    Source = "codex",
+                    SessionId = threadId,
+                    Mode = "codex_queued_steer",
+                    Message = "已排入当前 Codex 执行队列，当前轮次完成后将自动接续执行"
+                };
+            }
+            _managedCodexRuns.TryRemove(threadId, out _);
+        }
+
+        // 混合路线 A：携带图片附件时，使用 codex exec resume -i <imgPath> 原生多模态直接喂图，绕过沙盒路径限制并在聊天记录中原生显示图片
+        if (imageAttachments.Count > 0)
+        {
+            var imagePaths = imageAttachments.Select(a => a.LocalPath).ToList();
+            _log($"检测到 {imagePaths.Count} 张图片附件，使用 codex exec resume -i 原生多模态投递到 Codex 会话…");
+            var imgStart = await StartCodexExecResumeAsync(codexExe, threadId, effectiveMessage, sessionCwd, imagePaths);
+            if (imgStart.StartedOk)
+            {
+                _log($"Codex 原生多模态续跑已启动（会话 {threadId[..Math.Min(8, threadId.Length)]}…，图片={imagePaths.Count}，文件={fileAttachments.Count}）");
+                return new ReplyExecutionResult
+                {
+                    Ok = true,
+                    StatusCode = 200,
+                    Source = "codex",
+                    SessionId = threadId,
+                    Mode = "codex_exec_resume_image",
+                    Message = $"已通过原生视觉模式将 {imagePaths.Count} 张图片投递到 Codex 会话，完成后会自动推送结果"
+                };
+            }
+            string imgErr = string.IsNullOrWhiteSpace(imgStart.Error) ? "codex exec resume 启动失败" : imgStart.Error;
+            _log($"Codex 图片多模态投递失败：{MonitorHelpers.FirstLine(imgErr, 120)}");
+            return Fail(502, "codex", threadId, $"Codex 投递失败：{MonitorHelpers.FirstLine(imgErr, 160)}");
+        }
+
+        var queueArgs = new List<string> { "queue", "--thread", threadId, "--message", effectiveMessage, "--resume" };
         if (!string.IsNullOrWhiteSpace(sessionCwd) && Directory.Exists(sessionCwd))
         {
             queueArgs.Add("-C");
             queueArgs.Add(sessionCwd);
         }
 
-        // 模式 A（优先）：调用官方 codex queue --thread <id> --message <msg> --resume 唤醒 Codex 桌面端原会话
+        // 模式 A（优先）：调用官方 codex queue --thread <id> --message <msg> --resume 唤醒或中途插话 Codex 桌面端原会话
         var queueRes = await RunProcessWithArgsAsync(
             codexExe,
             queueArgs,
@@ -394,21 +909,28 @@ public sealed class SessionReplyService : IDisposable
 
         if (queueRes.ExitCode == 0 && !resumeWarn)
         {
-            _log($"Codex 桌面端远程回复投递成功（会话 {threadId[..Math.Min(8, threadId.Length)]}…）");
+            _log($"Codex 桌面端{(isSteer ? "中途插话" : "远程回复")}投递成功（会话 {threadId[..Math.Min(8, threadId.Length)]}…，附件={attachments.Count}）");
+            string okMsg = isSteer
+                ? (fileAttachments.Count > 0
+                    ? $"已中途排入 Codex 队列（含 {fileAttachments.Count} 个附件）"
+                    : "已中途插话并排入 Codex 桌面端执行队列")
+                : (fileAttachments.Count > 0
+                    ? $"已将消息与 {fileAttachments.Count} 个附件投递到 Codex 桌面端原会话并唤醒执行"
+                    : "已投递到 Codex 桌面端原会话并唤醒执行");
             return new ReplyExecutionResult
             {
                 Ok = true,
                 StatusCode = 200,
                 Source = "codex",
                 SessionId = threadId,
-                Mode = "codex_queue",
-                Message = "已投递到 Codex 桌面端原会话并唤醒执行"
+                Mode = isSteer ? "codex_queue_steer" : "codex_queue",
+                Message = okMsg
             };
         }
 
         // 模式 B（兜底）：若桌面端未运行或当前 CLI 不含 queue，启动后台 codex exec resume --skip-git-repo-check 接续原会话上下文
         _log($"codex queue 未能直接唤醒桌面端（exit={queueRes.ExitCode}），尝试后台 codex exec resume 兜底…");
-        var resumeStart = await StartCodexExecResumeAsync(codexExe, threadId, message, sessionCwd);
+        var resumeStart = await StartCodexExecResumeAsync(codexExe, threadId, effectiveMessage, sessionCwd);
         if (resumeStart.StartedOk)
         {
             _log($"Codex 后台续跑已启动（会话 {threadId[..Math.Min(8, threadId.Length)]}…）");
@@ -535,7 +1057,8 @@ public sealed class SessionReplyService : IDisposable
         string exePath,
         string threadId,
         string message,
-        string? workingDirectory = null)
+        string? workingDirectory = null,
+        IReadOnlyList<string>? imagePaths = null)
     {
         try
         {
@@ -558,6 +1081,17 @@ public sealed class SessionReplyService : IDisposable
             psi.ArgumentList.Add("resume");
             psi.ArgumentList.Add("--skip-git-repo-check");
             psi.ArgumentList.Add("--all");
+            if (imagePaths != null)
+            {
+                foreach (var imgPath in imagePaths)
+                {
+                    if (!string.IsNullOrWhiteSpace(imgPath) && File.Exists(imgPath))
+                    {
+                        psi.ArgumentList.Add("--image=" + imgPath);
+                    }
+                }
+            }
+            psi.ArgumentList.Add("--");
             psi.ArgumentList.Add(threadId);
             psi.ArgumentList.Add(message);
 
@@ -581,14 +1115,30 @@ public sealed class SessionReplyService : IDisposable
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
+            var managedRun = new ManagedCodexRun
+            {
+                Process = proc,
+                ThreadId = threadId,
+                WorkingDirectory = workingDirectory
+            };
+            _managedCodexRuns[threadId] = managedRun;
+
             // 观察 1.5 秒：若立刻异常退出则返回具体错误，否则放行后台继续运行（由 CodexWatcher 接管完成通知）
             var earlyExitTask = proc.WaitForExitAsync();
             var completed = await Task.WhenAny(earlyExitTask, Task.Delay(1500));
             if (completed == earlyExitTask)
             {
                 int code = proc.ExitCode;
+                if (_managedCodexRuns.TryGetValue(threadId, out var cur) && ReferenceEquals(cur, managedRun))
+                {
+                    _managedCodexRuns.TryRemove(threadId, out _);
+                }
                 proc.Dispose();
-                if (code == 0) return (true, "");
+                if (code == 0)
+                {
+                    _ = DrainQueuedCodexFollowUpAsync(exePath, threadId);
+                    return (true, "");
+                }
                 return (false, stderrBuf.ToString().Trim());
             }
 
@@ -597,7 +1147,7 @@ public sealed class SessionReplyService : IDisposable
                 try
                 {
                     await earlyExitTask;
-                    if (proc.ExitCode != 0)
+                    if (proc.ExitCode != 0 && !managedRun.StoppedByUser)
                     {
                         var err = MonitorHelpers.FirstLine(stderrBuf.ToString(), 120);
                         _log($"Codex 后台续跑退出（code={proc.ExitCode}）：{err}");
@@ -606,7 +1156,15 @@ public sealed class SessionReplyService : IDisposable
                 catch { }
                 finally
                 {
+                    if (_managedCodexRuns.TryGetValue(threadId, out var cur) && ReferenceEquals(cur, managedRun))
+                    {
+                        _managedCodexRuns.TryRemove(threadId, out _);
+                    }
                     proc.Dispose();
+                    if (!managedRun.StoppedByUser)
+                    {
+                        await DrainQueuedCodexFollowUpAsync(exePath, threadId);
+                    }
                 }
             });
             return (true, "");
@@ -614,6 +1172,33 @@ public sealed class SessionReplyService : IDisposable
         catch (Exception ex)
         {
             return (false, ex.Message);
+        }
+    }
+
+    private async Task DrainQueuedCodexFollowUpAsync(string exePath, string threadId)
+    {
+        if (!_codexPendingQueues.TryGetValue(threadId, out var q) || q.IsEmpty) return;
+
+        var msgParts = new List<string>();
+        var imgPaths = new List<string>();
+        string? cwd = null;
+        while (q.TryDequeue(out var next))
+        {
+            if (!string.IsNullOrWhiteSpace(next.Message)) msgParts.Add(next.Message);
+            if (next.ImagePaths.Count > 0) imgPaths.AddRange(next.ImagePaths);
+            if (string.IsNullOrWhiteSpace(cwd) && !string.IsNullOrWhiteSpace(next.WorkingDirectory))
+                cwd = next.WorkingDirectory;
+        }
+        if (msgParts.Count == 0 && imgPaths.Count == 0) return;
+
+        string mergedMsg = msgParts.Count > 0
+            ? string.Join("\n\n", msgParts)
+            : "请查看我刚刚补充上传的图片并继续处理。";
+        _log($"自动续跑 Codex 排队插话指令（会话 {threadId[..Math.Min(8, threadId.Length)]}…，合并 {Math.Max(1, msgParts.Count)} 条）…");
+        var res = await StartCodexExecResumeAsync(exePath, threadId, mergedMsg, cwd, imgPaths);
+        if (!res.StartedOk)
+        {
+            _log($"Codex 排队续跑启动失败：{MonitorHelpers.FirstLine(res.Error, 120)}");
         }
     }
 
@@ -665,8 +1250,27 @@ public sealed class SessionReplyService : IDisposable
         Error = error
     };
 
+    private static SessionControlResult ControlFail(int code, string source, string sessionId, string action, string error) => new()
+    {
+        Ok = false,
+        StatusCode = code,
+        Source = source,
+        SessionId = sessionId,
+        Action = action,
+        Error = error
+    };
+
     public void Dispose()
     {
+        foreach (var kv in _managedCodexRuns.ToArray())
+        {
+            if (_managedCodexRuns.TryRemove(kv.Key, out var run))
+            {
+                run.StoppedByUser = true;
+                try { if (!run.Process.HasExited) run.Process.Kill(entireProcessTree: true); } catch { }
+                try { run.Process.Dispose(); } catch { }
+            }
+        }
         _loopbackHttp.Dispose();
     }
 

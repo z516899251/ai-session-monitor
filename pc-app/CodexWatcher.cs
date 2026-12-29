@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -25,8 +26,29 @@ public sealed class CodexWatcher
     private string? _lastPollAt;
 
     private readonly Dictionary<string, TrackedCodexSession> _trackers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTime> _userStoppedUtc = new(StringComparer.OrdinalIgnoreCase);
 
     public List<ActiveSession> ActiveSessions { get; private set; } = new();
+
+    public void MarkStoppedByUser(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return;
+        _userStoppedUtc[sessionId] = DateTime.UtcNow;
+        if (_trackers.TryGetValue(sessionId, out var entry))
+        {
+            entry.Tracker.ForceMarkCancelledByUser();
+        }
+        ActiveSessions = ActiveSessions
+            .Where(x => !string.Equals(x.Id, sessionId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+    }
+
+    public bool WasStoppedByUserAfter(string sessionId, DateTime fileLastWriteUtc)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return false;
+        return _userStoppedUtc.TryGetValue(sessionId, out var stoppedAt) &&
+               stoppedAt >= fileLastWriteUtc.AddSeconds(-1);
+    }
 
     public CodexWatcher(Func<string> getCodexHome, Action<TaskEvent> onEvent, Action<string> log)
     {
@@ -80,8 +102,9 @@ public sealed class CodexWatcher
             var indexFile = Path.Combine(codexHome, "session_index.jsonl");
             var sessionsDir = Path.Combine(codexHome, "sessions");
 
-            var indexList = LoadSessionIndex(indexFile).Take(25).ToList();
-            var indexMap = indexList.ToDictionary(x => x.Id, x => x, StringComparer.OrdinalIgnoreCase);
+            var allIndexList = LoadSessionIndex(indexFile);
+            var indexMap = allIndexList.ToDictionary(x => x.Id, x => x, StringComparer.OrdinalIgnoreCase);
+            var indexList = allIndexList.Take(25).ToList();
             var candidates = new Dictionary<string, (string RolloutPath, string Title)>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var item in indexList)
@@ -463,6 +486,16 @@ public sealed class CodexWatcher
             catch
             {
                 // 忽略瞬态读写竞争
+            }
+        }
+
+        public void ForceMarkCancelledByUser()
+        {
+            if (LastStartIndex > LastTerminalIndex)
+            {
+                LastTerminalIndex = LastStartIndex;
+                LastTerminalType = "turn_aborted";
+                LastAbortedReason = "手机远程停止";
             }
         }
 

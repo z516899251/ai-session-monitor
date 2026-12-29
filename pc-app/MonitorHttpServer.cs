@@ -20,6 +20,9 @@ public sealed class MonitorHttpServer
         public Dictionary<string, string> Query { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
         public string Body { get; init; } = "";
+        public byte[] InitialBodyBytes { get; init; } = Array.Empty<byte>();
+        public long? ContentLength { get; init; }
+        public bool IsChunked { get; init; }
         public IPAddress RemoteAddress { get; init; } = IPAddress.Loopback;
         public bool IsLoopback => IPAddress.IsLoopback(RemoteAddress) ||
                                   RemoteAddress.ToString() is "::ffff:127.0.0.1" or "127.0.0.1" or "::1";
@@ -350,9 +353,63 @@ public sealed class MonitorHttpServer
                 return;
             }
 
+            if (req.Method == "POST" && req.Path == "/api/upload")
+            {
+                if (!_engine.Config.AllowRemoteReply)
+                {
+                    await WriteJsonAsync(stream, 403, new
+                    {
+                        ok = false,
+                        error = "电脑端未开启「允许手机远程回复」开关，请先在电脑端勾选开启"
+                    }, ct);
+                    return;
+                }
+
+                string rawName = req.Query.TryGetValue("name", out var qName) && !string.IsNullOrWhiteSpace(qName)
+                    ? qName
+                    : (req.Headers.TryGetValue("x-file-name", out var hName) && !string.IsNullOrWhiteSpace(hName)
+                        ? Uri.UnescapeDataString(hName)
+                        : "attachment.bin");
+                string rawMime = req.Query.TryGetValue("mime", out var qMime) && !string.IsNullOrWhiteSpace(qMime)
+                    ? qMime
+                    : (req.Headers.TryGetValue("x-file-mime", out var hMime) && !string.IsNullOrWhiteSpace(hMime)
+                        ? hMime
+                        : (req.Headers.TryGetValue("content-type", out var ctHdr) ? ctHdr.Split(';')[0].Trim() : "application/octet-stream"));
+
+                if (req.Headers.TryGetValue("expect", out var expHdr) &&
+                    expHdr.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+                {
+                    var contBytes = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                    await stream.WriteAsync(contBytes, 0, contBytes.Length, ct);
+                    await stream.FlushAsync(ct);
+                }
+
+                var (ok, attachment, err) = await _engine.SaveUploadedAttachmentAsync(
+                    rawName,
+                    rawMime,
+                    (destStream, copyCt) => CopyRequestBodyToStreamAsync(stream, req, destStream, copyCt),
+                    ct);
+
+                if (!ok || attachment == null)
+                {
+                    await WriteJsonAsync(stream, 400, new { ok = false, error = string.IsNullOrEmpty(err) ? "附件上传失败" : err }, ct);
+                    return;
+                }
+                await WriteJsonAsync(stream, 200, new { ok = true, attachment }, ct);
+                return;
+            }
+
             if (req.Method == "POST" && req.Path == "/api/reply")
             {
                 var resObj = await _engine.HandleRemoteReplyFromBodyAsync(req.Body);
+                int statusCode = resObj.Ok ? 200 : (resObj.StatusCode >= 400 ? resObj.StatusCode : 502);
+                await WriteJsonAsync(stream, statusCode, resObj, ct);
+                return;
+            }
+
+            if (req.Method == "POST" && req.Path == "/api/session/control")
+            {
+                var resObj = await _engine.HandleSessionControlFromBodyAsync(req.Body);
                 int statusCode = resObj.Ok ? 200 : (resObj.StatusCode >= 400 ? resObj.StatusCode : 502);
                 await WriteJsonAsync(stream, statusCode, resObj, ct);
                 return;
@@ -497,29 +554,46 @@ public sealed class MonitorHttpServer
         }
 
         int bodyStart = headerEnd + 4;
-        var bodyBytes = new MemoryStream();
-        if (allBytes.Length > bodyStart)
-        {
-            bodyBytes.Write(allBytes, bodyStart, allBytes.Length - bodyStart);
-        }
+        byte[] initialBodyBytes = allBytes.Length > bodyStart
+            ? allBytes[bodyStart..]
+            : Array.Empty<byte>();
 
-        string bodyText = "";
-        if (ctxHeaders.TryGetValue("content-length", out var clStr) && int.TryParse(clStr, out var contentLen) && contentLen > 0)
+        long? parsedContentLength = null;
+        if (ctxHeaders.TryGetValue("content-length", out var clStr) &&
+            long.TryParse(clStr.Trim(), out var clVal) && clVal >= 0)
         {
-            contentLen = Math.Min(contentLen, 1024 * 1024);
-            while (bodyBytes.Length < contentLen)
-            {
-                int need = (int)Math.Min(chunk.Length, contentLen - bodyBytes.Length);
-                int n = await stream.ReadAsync(chunk, 0, need, token);
-                if (n <= 0) break;
-                bodyBytes.Write(chunk, 0, n);
-            }
-            bodyText = Encoding.UTF8.GetString(bodyBytes.ToArray());
+            parsedContentLength = clVal;
         }
-        else if (ctxHeaders.TryGetValue("transfer-encoding", out var te) &&
-                 te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        bool isChunked = ctxHeaders.TryGetValue("transfer-encoding", out var teHdr) &&
+                         teHdr.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+
+        bool isRawStreamingUpload = method == "POST" && pathOnly == "/api/upload";
+        string bodyText = "";
+
+        if (!isRawStreamingUpload)
         {
-            bodyText = await ReadChunkedBodyAsync(stream, bodyBytes.ToArray(), token);
+            var bodyBytes = new MemoryStream();
+            if (initialBodyBytes.Length > 0)
+            {
+                bodyBytes.Write(initialBodyBytes, 0, initialBodyBytes.Length);
+            }
+
+            if (parsedContentLength.HasValue && parsedContentLength.Value > 0)
+            {
+                long contentLen = Math.Min(parsedContentLength.Value, 1024 * 1024);
+                while (bodyBytes.Length < contentLen)
+                {
+                    int need = (int)Math.Min(chunk.Length, contentLen - bodyBytes.Length);
+                    int n = await stream.ReadAsync(chunk, 0, need, token);
+                    if (n <= 0) break;
+                    bodyBytes.Write(chunk, 0, n);
+                }
+                bodyText = Encoding.UTF8.GetString(bodyBytes.ToArray());
+            }
+            else if (isChunked)
+            {
+                bodyText = await ReadChunkedBodyAsync(stream, bodyBytes.ToArray(), token);
+            }
         }
 
         var ctx = new HttpReqContext
@@ -527,6 +601,9 @@ public sealed class MonitorHttpServer
             Method = method,
             Path = pathOnly,
             Body = bodyText,
+            InitialBodyBytes = isRawStreamingUpload ? initialBodyBytes : Array.Empty<byte>(),
+            ContentLength = parsedContentLength,
+            IsChunked = isChunked,
             RemoteAddress = remoteIp
         };
 
@@ -545,6 +622,157 @@ public sealed class MonitorHttpServer
         }
 
         return ctx;
+    }
+
+    private sealed class StreamingBodyReader
+    {
+        private readonly NetworkStream _stream;
+        private readonly byte[] _initial;
+        private int _initPos;
+        private readonly byte[] _buf = new byte[65536];
+        private int _bufPos;
+        private int _bufLen;
+
+        public StreamingBodyReader(NetworkStream stream, byte[] initial)
+        {
+            _stream = stream;
+            _initial = initial;
+        }
+
+        private async Task<int> FillBufferAsync(CancellationToken ct)
+        {
+            if (_bufPos < _bufLen) return _bufLen - _bufPos;
+            if (_initPos < _initial.Length)
+            {
+                int copy = Math.Min(_buf.Length, _initial.Length - _initPos);
+                Buffer.BlockCopy(_initial, _initPos, _buf, 0, copy);
+                _initPos += copy;
+                _bufPos = 0;
+                _bufLen = copy;
+                return copy;
+            }
+            using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            idleCts.CancelAfter(TimeSpan.FromSeconds(60));
+            int n = await _stream.ReadAsync(_buf, 0, _buf.Length, idleCts.Token);
+            _bufPos = 0;
+            _bufLen = Math.Max(0, n);
+            return _bufLen;
+        }
+
+        public async Task<string> ReadLineAsync(CancellationToken ct)
+        {
+            var sb = new StringBuilder(32);
+            while (sb.Length < 4096)
+            {
+                if (_bufPos >= _bufLen)
+                {
+                    int got = await FillBufferAsync(ct);
+                    if (got <= 0) throw new EndOfStreamException("分块上传流意外中断");
+                }
+                byte b = _buf[_bufPos++];
+                if (b == '\n')
+                {
+                    if (sb.Length > 0 && sb[^1] == '\r') sb.Length--;
+                    return sb.ToString();
+                }
+                sb.Append((char)b);
+            }
+            throw new InvalidOperationException("分块头部行过长");
+        }
+
+        public async Task CopyExactAsync(Stream dest, long count, CancellationToken ct)
+        {
+            long remaining = count;
+            while (remaining > 0)
+            {
+                if (_bufPos >= _bufLen)
+                {
+                    int got = await FillBufferAsync(ct);
+                    if (got <= 0) throw new EndOfStreamException("上传连接意外中断，文件未传输完整");
+                }
+                int take = (int)Math.Min(remaining, _bufLen - _bufPos);
+                await dest.WriteAsync(_buf, _bufPos, take, ct);
+                _bufPos += take;
+                remaining -= take;
+            }
+        }
+    }
+
+    private static async Task<long> CopyRequestBodyToStreamAsync(
+        NetworkStream stream,
+        HttpReqContext req,
+        Stream dest,
+        CancellationToken ct)
+    {
+        if (req.IsChunked)
+        {
+            var reader = new StreamingBodyReader(stream, req.InitialBodyBytes);
+            long total = 0;
+            while (true)
+            {
+                var line = await reader.ReadLineAsync(ct);
+                var hex = line.Split(';')[0].Trim();
+                if (!long.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out long chunkLen) || chunkLen < 0)
+                {
+                    throw new InvalidOperationException("分块上传编码格式无效");
+                }
+                if (chunkLen == 0)
+                {
+                    // 消费末尾 trailer 直到空行
+                    while (true)
+                    {
+                        var trailer = await reader.ReadLineAsync(ct);
+                        if (trailer.Length == 0) break;
+                    }
+                    break;
+                }
+                await reader.CopyExactAsync(dest, chunkLen, ct);
+                total += chunkLen;
+                // 消费每个 chunk 末尾的 CRLF
+                await reader.ReadLineAsync(ct);
+            }
+            await dest.FlushAsync(ct);
+            return total;
+        }
+
+        if (req.ContentLength.HasValue)
+        {
+            long expected = req.ContentLength.Value;
+            if (expected <= 0) return 0;
+
+            long written = 0;
+            if (req.InitialBodyBytes.Length > 0)
+            {
+                int first = (int)Math.Min(expected, req.InitialBodyBytes.Length);
+                await dest.WriteAsync(req.InitialBodyBytes, 0, first, ct);
+                written += first;
+            }
+
+            var buf = new byte[65536];
+            while (written < expected)
+            {
+                int need = (int)Math.Min(buf.Length, expected - written);
+                using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                idleCts.CancelAfter(TimeSpan.FromSeconds(60));
+                int n = await stream.ReadAsync(buf, 0, need, idleCts.Token);
+                if (n <= 0)
+                {
+                    throw new EndOfStreamException("上传连接意外中断，文件未传输完整");
+                }
+                await dest.WriteAsync(buf, 0, n, ct);
+                written += n;
+            }
+            await dest.FlushAsync(ct);
+            return written;
+        }
+
+        if (req.InitialBodyBytes.Length > 0)
+        {
+            await dest.WriteAsync(req.InitialBodyBytes, 0, req.InitialBodyBytes.Length, ct);
+            await dest.FlushAsync(ct);
+            return req.InitialBodyBytes.Length;
+        }
+        return 0;
     }
 
     private static async Task<string> ReadChunkedBodyAsync(NetworkStream stream, byte[] alreadyRead, CancellationToken ct)
@@ -636,7 +864,7 @@ public sealed class MonitorHttpServer
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {bodyBytes.Length}\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Headers: Content-Type, X-Monitor-Pin, X-Relay-Token\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, X-Monitor-Pin, X-Relay-Token, X-File-Name, X-File-Mime\r\n" +
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
             $"Cache-Control: {cacheControl}\r\n" +
             "Connection: close\r\n\r\n";
@@ -663,7 +891,7 @@ public sealed class MonitorHttpServer
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {bodyBytes.Length}\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Headers: Content-Type, X-Monitor-Pin, X-Relay-Token\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, X-Monitor-Pin, X-Relay-Token, X-File-Name, X-File-Mime\r\n" +
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n";
